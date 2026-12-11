@@ -1,2 +1,17 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+
+
+@media print {
+
+  nav,
+  header,
+  aside,
+  button {
+    display: none !important;
+  }
+
+  body {
+    background: #ffffff !important;
+  }
+}

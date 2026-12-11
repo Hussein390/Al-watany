@@ -19,7 +19,7 @@ export default function Envirnoment() {
   ]
   return (
     <div>
-      <div className="px-2 hover:bg-stone-100 delay-75  w-[160px]  rounded-md bg-n2dark border relative my-5 z-50">
+      <div className=" hover:bg-stone-100 delay-75  w-[160px]  rbg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md px-2 py-1 relative my-5 z-50">
         <div className="flex py-[4px] w-full justify-between items-center cursor-pointer mb-1" onClick={() => setIsFelter(prev => !prev)}>
           <h1 className=" text-black mr-2" > {felterText}</h1>
           {isFelter ? <ChevronDown className="animate-pulse " /> : <ChevronUp />}

@@ -9,42 +9,90 @@ generator client {
 }
 
 datasource db {
-  provider  = "postgresql"
-  url       = env("DATABASE_URL")
-  directUrl = env("DIRECT_URL")
+  provider = "mongodb"
+  url      = env("DATABASE_URL")
 }
 
-model Dilvered {
-  id            String      @id @default(uuid())
-  clientName    String
-  price         Int         @default(35000)
-  phone         String
-  address       String
-  deliveryCost  Int?        @default(0)
-  image         String?
-  isReceived    Boolean     @default(false)
-  isOnline      Boolean     @default(false)
+enum InstallmentStatus {
+  ACTIVE
+  COMPLETED
+  DEFAULTED
+}
+
+model Client {
+  id           String  @id @default(auto()) @map("_id") @db.ObjectId
+  clientName   String
+  clientImage  String?
+  IDFrontImage String?
+  IDBackImage  String?
+  phone        String
+  address      String
+  latitude     Float?
+  longitude    Float?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  environment   Environment   @relation(fields: [environmentId], references: [id])
+  environmentId String        @db.ObjectId
+  user          User          @relation(fields: [userId], references: [id])
+  userId        String        @db.ObjectId
+  installments  Installment[]
+}
+
+model Installment {
+  id            String  @id @default(auto()) @map("_id") @db.ObjectId
+  stufName      String
+  proposalImage String?
+  isReceived    Boolean @default(false)
+
+  // Installment financial terms (whole IQD as Int)
+  principalAmount Int               @default(0)
+  profitAmount    Int               @default(0)
+  currentAmount   Int               @default(0)
+  dailyAmount     Int               @default(0)
+  remainingAmount Int               @default(0)
+  startDate       DateTime          @default(now())
+  status          InstallmentStatus @default(ACTIVE)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  client        Client      @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  clientId      String      @db.ObjectId
+  environment   Environment @relation(fields: [environmentId], references: [id])
+  environmentId String      @db.ObjectId
+  user          User        @relation(fields: [userId], references: [id])
+  userId        String      @db.ObjectId
+  dailyPays     DailyPays[]
+}
+
+model DailyPays {
+  id           String  @id @default(auto()) @map("_id") @db.ObjectId
+  amountPaid   Int
+  deliveryName String?
+  note         String?
+
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
-  environment   Environment @relation(fields: [environmentId], references: [id])
-  environmentId String
-  user          User        @relation(fields: [userId], references: [id])
-  userId        String
+  installment   Installment @relation(fields: [installmentId], references: [id], onDelete: Cascade)
+  installmentId String      @db.ObjectId
 }
 
 /// Environment
 model Environment {
-  id            String         @id @default(uuid()) @map("_id")
+  id            String         @id @default(auto()) @map("_id") @db.ObjectId
   name          String         @unique
   password      String
   ownerId       String
   owner         User           @relation("OwnerEnvironments", fields: [ownerId], references: [id])
   collaborators Collaborator[]
-  dilvered      Dilvered[]
+  clients       Client[]
+  installments  Installment[]
 }
 
 model Collaborator {
-  id            String      @id @default(uuid()) @map("_id")
+  id            String      @id @default(auto()) @map("_id") @db.ObjectId
   userId        String
   environmentId String
   user          User        @relation(fields: [userId], references: [id])
@@ -56,7 +104,7 @@ model Collaborator {
 }
 
 model DeliveryProfile {
-  id             String       @id @default(uuid())
+  id             String       @id @default(auto()) @map("_id") @db.ObjectId
   collaboratorId String       @unique
   deliveryCost   Int?         @default(0)
   address        String       @default("بلديات")
@@ -72,32 +120,32 @@ enum Role {
 
 // USER MODLE
 model User {
-  id                String          @id @default(uuid())
+  id                String         @id @default(auto()) @map("_id") @db.ObjectId
   name              String?
-  email             String          @unique
+  email             String         @unique
   emailVerified     DateTime?
   image             String?
   accounts          Account[]
   sessions          Session[]
-  // Optional for WebAuthn support
-  Authenticator     Authenticator[]
-  deliveries        Dilvered[]
-  createdAt         DateTime        @default(now())
+  clients           Client[]
+  createdAt         DateTime       @default(now())
   Collaborator      Collaborator[]
-  OwnerEnvironments Environment[]   @relation("OwnerEnvironments")
+  OwnerEnvironments Environment[]  @relation("OwnerEnvironments")
+  installments      Installment[]
 }
 
 model Account {
-  userId            String
+  id                String  @id @default(auto()) @map("_id") @db.ObjectId
+  userId            String  @db.ObjectId
   type              String
   provider          String
   providerAccountId String
-  refresh_token     String?
-  access_token      String?
+  refresh_token     String? @db.String
+  access_token      String? @db.String
   expires_at        Int?
   token_type        String?
   scope             String?
-  id_token          String?
+  id_token          String? @db.String
   session_state     String?
 
   createdAt DateTime @default(now())
@@ -105,12 +153,13 @@ model Account {
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@id([provider, providerAccountId])
+  @@unique([provider, providerAccountId])
 }
 
 model Session {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
   sessionToken String   @unique
-  userId       String
+  userId       String   @db.ObjectId
   expires      DateTime
   user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -119,25 +168,10 @@ model Session {
 }
 
 model VerificationToken {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
   identifier String
   token      String
   expires    DateTime
 
-  @@id([identifier, token])
-}
-
-// Optional for WebAuthn support
-model Authenticator {
-  credentialID         String  @unique
-  userId               String
-  providerAccountId    String
-  credentialPublicKey  String
-  counter              Int
-  credentialDeviceType String
-  credentialBackedUp   Boolean
-  transports           String?
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@id([userId, credentialID])
+  @@unique([identifier, token])
 }

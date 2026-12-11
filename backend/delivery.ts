@@ -1,10 +1,15 @@
 "use server"
-import { auth } from '@/auth'
 import { db } from '@/db';
 import { supabase } from '@/supabase';
 import { startOfDay, endOfDay } from 'date-fns';
-import { v4 as uuidv4 } from 'uuid';
-
+import { auth } from "@/auth" // adjust path to your NextAuth/Auth.js export
+import { revalidatePath } from 'next/cache';
+import {
+  clearRoleCookie,
+  getMatchedRoleCookie,
+  type RoleType,
+  setRoleCookie,
+} from './role-cookie'
 // ENVIRONMENT CREATION
 export async function CREATE_ENVIRONMENT({name, password}: {name: string, password: string}) {  
   try {    
@@ -52,7 +57,7 @@ export async function GET_ENVIRONMENT({ name }: { name: string }) {
         where: {
           name: { contains: name.trim(), mode: 'insensitive' },
         }, include: {
-          dilvered: true,
+          clients: true,
           collaborators: true,
           owner: true
         } }),
@@ -80,8 +85,6 @@ export async function GET_ENVIRONMENT_BY_ID({ id }: { id: string }) {
       db.environment.findUnique({
         where: { id },
         include: {
-          dilvered: true,
-          collaborators: true,
           owner: true
         }
       }),
@@ -129,7 +132,8 @@ export async function DELETE_ENVIRONMENT_BY_ID({ id, password }: { id: string, p
         password
       },
       include: {
-        dilvered: true,
+        clients: true,
+        installments: true,
         collaborators: true, 
         owner: true
       }
@@ -144,6 +148,489 @@ export async function DELETE_ENVIRONMENT_BY_ID({ id, password }: { id: string, p
 }
 
 
+export async function Get_Environment_Overview(environmentIdRaw: string) {
+  try {
+    const authCheck = await getAuthorizedUserAndEnv(environmentIdRaw)
+    if (!authCheck.ok) return authCheck
+
+    const { environment } = authCheck
+
+    const [rawClients, rawPayments] = await Promise.all([
+      db.client.findMany({
+        where: { environmentId: environment.id },
+        orderBy: { createdAt: "desc" },
+        select: {
+          id: true,
+          clientName: true,
+          clientImage: true,
+          phone: true,
+          address: true,
+          latitude: true,
+          longitude: true,
+          createdAt: true,
+          installments: {
+            orderBy: { createdAt: "desc" },
+            select: {
+              id: true,
+              stufName: true,
+              isReceived: true,
+              principalAmount: true,
+              profitAmount: true,
+              currentAmount: true,
+              dailyAmount: true,
+              remainingAmount: true,
+              status: true,
+              createdAt: true,
+            },
+          },
+        },
+      }),
+      db.dailyPays.findMany({
+        where: {
+          installment: {
+            environmentId: environment.id,
+          },
+        },
+        orderBy: { createdAt: "desc" },
+        select: {
+          id: true,
+          amountPaid: true,
+          deliveryName: true,
+          note: true,
+          createdAt: true,
+          installment: {
+            select: {
+              id: true,
+              stufName: true,
+              remainingAmount: true,
+              client: {
+                select: {
+                  id: true,
+                  clientName: true,
+                  phone: true,
+                },
+              },
+            },
+          },
+        },
+      }),
+    ])
+
+    // Resolve delivery names ONCE for all payments
+    const resolvedPayments = await resolveDeliveryNames(rawPayments)
+
+    // Group payments by installmentId in a single pass
+    const paymentsByInstallmentId = new Map<string, typeof resolvedPayments>()
+    for (const pay of resolvedPayments) {
+      const instId = pay.installment?.id
+      if (!instId) continue
+      const list = paymentsByInstallmentId.get(instId)
+      if (list) {
+        list.push(pay)
+      } else {
+        paymentsByInstallmentId.set(instId, [pay])
+      }
+    }
+
+    const clients = rawClients.map((client) => ({
+      ...client,
+      installments: client.installments.map((inst) => ({
+        ...inst,
+        dailyPays: paymentsByInstallmentId.get(inst.id) ?? [],
+      })),
+    }))
+
+    return {
+      ok: true as const,
+      clients,
+      payments: resolvedPayments,
+    }
+  } catch (err: unknown) {
+    console.error("Get_Environment_Overview error:", err)
+    return {
+      ok: false as const,
+      error: "حدث خطأ في الخادم أثناء جلب بيانات العملاء والأقساط والدفعات.",
+    }
+  }
+}
+export async function Get_Delivery_Tasks_And_Daily_History(
+  environmentIdRaw: string
+) {
+  try {
+    const authCheck = await getAuthorizedUserAndEnv(environmentIdRaw)
+    if (!authCheck.ok) return authCheck
+
+    const { environment } = authCheck
+
+    const [clients, rawPayments] = await Promise.all([
+      db.client.findMany({
+        where: { environmentId: environment.id },
+        orderBy: { clientName: 'asc' },
+        select: {
+          id: true,
+          clientName: true,
+          phone: true,
+          address: true,
+          installments: {
+            orderBy: { createdAt: 'desc' },
+            select: {
+              id: true,
+              stufName: true,
+              isReceived: true,
+              principalAmount: true,
+              profitAmount: true,
+              currentAmount: true,
+              dailyAmount: true,
+              remainingAmount: true,
+              status: true,
+              createdAt: true,
+            },
+          },
+        },
+      }),
+      db.dailyPays.findMany({
+        where: {
+          installment: {
+            environmentId: environment.id,
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          amountPaid: true,
+          deliveryName: true,
+          note: true,
+          createdAt: true,
+          installment: {
+            select: {
+              id: true,
+              stufName: true,
+              dailyAmount: true,
+              remainingAmount: true,
+              client: {
+                select: {
+                  id: true,
+                  clientName: true,
+                  phone: true,
+                },
+              },
+            },
+          },
+        },
+      }),
+    ])
+
+    const payments = await resolveDeliveryNames(rawPayments)
+
+    return {
+      ok: true as const,
+      clients,
+      payments,
+    }
+  } catch (err: unknown) {
+    console.error('Get_Delivery_Tasks_And_Daily_History error:', err)
+    return {
+      ok: false as const,
+      error: 'حدث خطأ أثناء جلب مهام المندوب وسجل الدفعات اليومية.',
+    }
+  }
+}
+
+function normalizePhoneDigits(raw: string): string {
+  const arabicDigitsMap: Record<string, string> = {
+    "٠": "0",
+    "١": "1",
+    "٢": "2",
+    "٣": "3",
+    "٤": "4",
+    "٥": "5",
+    "٦": "6",
+    "٧": "7",
+    "٨": "8",
+    "٩": "9",
+  }
+
+  return raw
+    .replace(/[٠-٩]/g, (d) => arabicDigitsMap[d] ?? d)
+    .replace(/\D/g, "")
+}
+
+export async function Lookup_Client_By_Phone(
+  phone: string,
+  environmentId?: string
+) {
+  try {
+    const cleanPhone = normalizePhoneDigits(phone || "")
+    if (cleanPhone.length < 6) {
+      return {
+        ok: false as const,
+        error: "يرجى إدخال رقم هاتف صحيح للبحث.",
+      }
+    }
+
+    const lookupLength = Math.min(cleanPhone.length, 9)
+    const tailDigits = cleanPhone.slice(-lookupLength)
+
+    const clients = await db.client.findMany({
+      where: {
+        ...(environmentId ? { environmentId } : {}),
+        phone: {
+          contains: tailDigits,
+        },
+      },
+      orderBy: { createdAt: "desc" },
+      take: 10,
+      select: {
+        id: true,
+        clientName: true,
+        phone: true,
+        address: true,
+        createdAt: true,
+        installments: {
+          orderBy: { createdAt: "desc" },
+          select: {
+            id: true,
+            stufName: true,
+            isReceived: true,
+            principalAmount: true,
+            profitAmount: true,
+            currentAmount: true,
+            dailyAmount: true,
+            remainingAmount: true,
+            status: true,
+            createdAt: true,
+            dailyPays: {
+              orderBy: { createdAt: "desc" },
+              select: {
+                id: true,
+                amountPaid: true,
+                deliveryName: true,
+                note: true,
+                createdAt: true,
+              },
+            },
+          },
+        },
+      },
+    })
+
+    const exactOrCloseMatches = clients.filter((c) => {
+      const dbDigits = normalizePhoneDigits(c.phone || "")
+      return dbDigits === cleanPhone || dbDigits.endsWith(tailDigits)
+    })
+
+    const finalClients = exactOrCloseMatches.length > 0 ? exactOrCloseMatches : clients
+
+    if (finalClients.length === 0) {
+      return {
+        ok: false as const,
+        error: "لم يتم العثور على أي عميل بهذا الرقم.",
+      }
+    }
+
+    const resolvedClients = await Promise.all(
+      finalClients.map(async (client) => ({
+        ...client,
+        installments: await Promise.all(
+          client.installments.map(async (inst) => ({
+            ...inst,
+            dailyPays: await resolveDeliveryNames(inst.dailyPays),
+          }))
+        ),
+      }))
+    )
+
+    return {
+      ok: true as const,
+      clients: resolvedClients,
+    }
+  } catch (err: unknown) {
+    console.error("Lookup_Client_By_Phone error:", err)
+    return {
+      ok: false as const,
+      error: "حدث خطأ أثناء البحث عن معلومات العميل.",
+    }
+  }
+}
+
+
+// Edit
+
+export async function Update_Daily_Pay(params: {
+  paymentId: string
+  newAmountPaid: number
+  note?: string
+}) {
+  try {
+    const paymentId = params.paymentId?.trim()
+    const nextAmount = Number(params.newAmountPaid)
+
+    if (!paymentId) {
+      return { ok: false as const, error: 'معرّف الدفعة غير صالح.' }
+    }
+
+    if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+      return { ok: false as const, error: 'يجب أن يكون المبلغ أكبر من صفر.' }
+    }
+
+    const existingPay = await db.dailyPays.findUnique({
+      where: { id: paymentId },
+      select: {
+        id: true,
+        amountPaid: true,
+        installmentId: true,
+      },
+    })
+
+    if (!existingPay) {
+      return { ok: false as const, error: 'الدفعة غير موجودة.' }
+    }
+
+    const updatedPayment = await db.dailyPays.update({
+      where: { id: paymentId },
+      data: {
+        amountPaid: nextAmount,
+        ...(params.note !== undefined ? { note: params.note.trim() || null } : {}),
+      },
+      select: {
+        id: true,
+        amountPaid: true,
+        deliveryName: true,
+        note: true,
+        createdAt: true,
+        installmentId: true,
+      },
+    })
+
+    const diff = nextAmount - Number(existingPay.amountPaid || 0)
+    let updatedInstallment: {
+      id: string
+      currentAmount: number
+      remainingAmount: number
+      status: string
+    } | null = null
+
+    if (diff !== 0) {
+      const inst = await db.installment.findUnique({
+        where: { id: existingPay.installmentId },
+        select: {
+          id: true,
+          principalAmount: true,
+          profitAmount: true,
+          currentAmount: true,
+        },
+      })
+
+      if (inst) {
+        const nextCurrent = Math.max(0, Number(inst.currentAmount || 0) + diff)
+        const totalContract =
+          Number(inst.principalAmount || 0) + Number(inst.profitAmount || 0)
+        const nextRemaining = Math.max(0, totalContract - nextCurrent)
+        const nextStatus = nextRemaining === 0 ? 'COMPLETED' : 'ACTIVE'
+
+        updatedInstallment = await db.installment.update({
+          where: { id: inst.id },
+          data: {
+            currentAmount: nextCurrent,
+            remainingAmount: nextRemaining,
+            status: nextStatus,
+          },
+          select: {
+            id: true,
+            currentAmount: true,
+            remainingAmount: true,
+            status: true,
+          },
+        })
+      }
+    }
+
+    return {
+      ok: true as const,
+      payment: updatedPayment,
+      installment: updatedInstallment,
+    }
+  } catch (err: unknown) {
+    console.error('Update_Daily_Pay error:', err)
+    return { ok: false as const, error: 'حدث خطأ أثناء تعديل المبلغ.' }
+  }
+}
+
+export async function Delete_Daily_Pay(paymentIdRaw: string) {
+  try {
+    const paymentId = paymentIdRaw?.trim()
+    if (!paymentId) {
+      return { ok: false as const, error: 'معرّف الدفعة غير صالح.' }
+    }
+
+    const existingPay = await db.dailyPays.findUnique({
+      where: { id: paymentId },
+      select: {
+        id: true,
+        amountPaid: true,
+        installmentId: true,
+      },
+    })
+
+    if (!existingPay) {
+      return { ok: false as const, error: 'الدفعة غير موجودة.' }
+    }
+
+    await db.dailyPays.delete({
+      where: { id: paymentId },
+    })
+
+    const removedAmount = Number(existingPay.amountPaid || 0)
+    let updatedInstallment: {
+      id: string
+      currentAmount: number
+      remainingAmount: number
+      status: string
+    } | null = null
+
+    const inst = await db.installment.findUnique({
+      where: { id: existingPay.installmentId },
+      select: {
+        id: true,
+        principalAmount: true,
+        profitAmount: true,
+        currentAmount: true,
+      },
+    })
+
+    if (inst) {
+      const nextCurrent = Math.max(0, Number(inst.currentAmount || 0) - removedAmount)
+      const totalContract =
+        Number(inst.principalAmount || 0) + Number(inst.profitAmount || 0)
+      const nextRemaining = Math.max(0, totalContract - nextCurrent)
+      const nextStatus = nextRemaining === 0 ? 'COMPLETED' : 'ACTIVE'
+
+      updatedInstallment = await db.installment.update({
+        where: { id: inst.id },
+        data: {
+          currentAmount: nextCurrent,
+          remainingAmount: nextRemaining,
+          status: nextStatus,
+        },
+        select: {
+          id: true,
+          currentAmount: true,
+          remainingAmount: true,
+          status: true,
+        },
+      })
+    }
+
+    return {
+      ok: true as const,
+      deletedId: paymentId,
+      installment: updatedInstallment,
+    }
+  } catch (err: unknown) {
+    console.error('Delete_Daily_Pay error:', err)
+    return { ok: false as const, error: 'حدث خطأ أثناء حذف الدفعة.' }
+  }
+}
 //ADD A COLLABORATOR
 type AddColla = {
   email: string,
@@ -268,145 +755,837 @@ export async function GET_COLLABORATORS(environmentId: string) {
       if (err instanceof Error) return "Error----" + err.message;
       else return "Unknown Error occurred";
     }
-  }
-export async function CHECK_ROLE(environmentId: string) {
+}
+  
+
+
+
+
+export type EnvironmentRole = 'OWNER' | 'ADMIN' | 'VIEWER' | 'DELIVERY' | 'NONE'
+
+export type CheckRoleResponse = {
+  allowed: boolean
+  role: EnvironmentRole
+  error?: string
+}
+
+
+export interface CheckRoleResult {
+  allowed: boolean
+  role: RoleType
+  isDelivery: boolean
+  error?: string
+}
+
+export async function CHECK_ROLE(
+  environmentId: string,
+  options?: { forceRefresh?: boolean }
+): Promise<CheckRoleResult> {
   try {
-    const session = await auth();
-    if (!session?.user?.email) return "You need to sign in first";
-      
-    const user = await db.user.findUnique({ where: { email: session.user.email } });
-    if (!user?.id) return "User Not Found";
+    const cleanEnvId = environmentId?.trim()
+    if (!cleanEnvId) {
+      return {
+        allowed: false,
+        role: 'NONE',
+        isDelivery: false,
+        error: 'Environment ID is required',
+      }
+    }
+
+    const session = await auth()
+    const email = session?.user?.email?.toLowerCase().trim()
+
+    // لا توجد جلسة حالية -> امسح الكوكي إن وُجد
+    if (!email) {
+      await clearRoleCookie()
+      return {
+        allowed: false,
+        role: 'NONE',
+        isDelivery: false,
+        error: 'You need to sign in first',
+      }
+    }
+
+    // مطابقة الكوكي مع إيميل الجلسة الحالية و envId (وإذا اختلف الإيميل يتم مسحه تلقائياً)
+    if (!options?.forceRefresh) {
+      const matched = await getMatchedRoleCookie(email, cleanEnvId)
+      if (matched) {
+        return {
+          allowed: matched.role !== 'NONE' && !matched.isDelivery,
+          role: matched.role,
+          isDelivery: matched.isDelivery,
+        }
+      }
+    }
+
+    // جلب الدور من قاعدة البيانات للحساب الحالي وتحديث الكوكي له
+    const user = await db.user.findUnique({
+      where: { email },
+      select: { id: true, email: true },
+    })
+
+    if (!user?.id) {
+      await clearRoleCookie()
+      return {
+        allowed: false,
+        role: 'NONE',
+        isDelivery: false,
+        error: 'User Not Found',
+      }
+    }
 
     const environment = await db.environment.findUnique({
-      where: { id: environmentId },
-      include: {
+      where: { id: cleanEnvId },
+      select: {
+        ownerId: true,
         collaborators: {
-          where: { userId: user.id }, 
+          where: { userId: user.id },
           select: { role: true },
+          take: 1,
         },
       },
-    });
+    })
 
-    if (!environment) return "Environment ID Is Not Found";
-
-    const isOwner = environment.ownerId === user.id;
-    const isCollaborator = environment.collaborators[0]?.role;
-
-    if (isCollaborator === 'DELIVERY') {
-      return false;
-    } else if (isOwner || ['ADMIN', 'VIEWER'].includes(isCollaborator)) {
-      return true;
+    if (!environment) {
+      return {
+        allowed: false,
+        role: 'NONE',
+        isDelivery: false,
+        error: 'Environment ID Is Not Found',
+      }
     }
 
-    return "ُEither sign in or create an environment";
+    let resolvedRole: RoleType = 'NONE'
+    if (environment.ownerId === user.id) {
+      resolvedRole = 'OWNER'
+    } else {
+      const collabRole = environment.collaborators[0]?.role as RoleType | undefined
+      if (collabRole === 'ADMIN' || collabRole === 'VIEWER' || collabRole === 'DELIVERY') {
+        resolvedRole = collabRole
+      }
+    }
+
+    if (resolvedRole === 'NONE') {
+      await clearRoleCookie()
+      return {
+        allowed: false,
+        role: 'NONE',
+        isDelivery: false,
+        error: 'Either sign in or create an environment',
+      }
+    }
+
+    const isDelivery = resolvedRole === 'DELIVERY'
+    const allowed = !isDelivery
+
+    await setRoleCookie({
+      userId: user.id,
+      email: user.email?.toLowerCase().trim() ?? email,
+      envId: cleanEnvId,
+      role: resolvedRole,
+      isDelivery,
+    })
+
+    return { allowed, role: resolvedRole, isDelivery }
   } catch (err: unknown) {
-    if (err instanceof Error) return "Error----" + err.message;
-    else return "Unknown Error occurred";
+    const message = err instanceof Error ? err.message : 'Unknown Error occurred'
+    return {
+      allowed: false,
+      role: 'NONE',
+      isDelivery: false,
+      error: `Error----${message}`,
+    }
   }
 }
 
 
 
-// CREATE A DELIVERY TASK
-type CreateDeliveryTask = {
-  environmentId: string,
-  clientName: string,
-  price: number,
-  phone: string,
-  image: string,
-  createdAt?: Date,
-  updatedAt?: Date,
-}
-export async function uploadImageToSupabase(file: File, filePath: string) {
-  const { data, error } = await supabase.storage
-    .from('uploads')
-    .upload(filePath, file, {
-      cacheControl: '3600',
-      upsert: true,
-    });
-
-  if (error) {
-    console.error('Supabase upload error:', error); // 👈 log actual error
-    return'Image upload failed';
-  }
-
-  const publicUrl = supabase.storage
-    .from('uploads')
-    .getPublicUrl(filePath).data.publicUrl;
-
-  return publicUrl;
+export interface AddClientOnlyInput {
+  environmentId: string
+  clientName: string
+  clientImage?: string | null
+  IDFrontImage?: string | null
+  IDBackImage?: string | null
+  phone: string
+  address: string
+  latitude?: number | null
+  longitude?: number | null
 }
 
-export async function CREATE_DELIVERY_TASK({ environmentId, clientName, price, phone, image }: CreateDeliveryTask) {
+export interface AddInstallmentOnlyInput {
+  environmentId: string
+  clientId: string
+  stufName: string
+  proposalImage?: string | null
+  isReceived: boolean
+  principalAmount: number
+  profitAmount: number
+  currentAmount?: number
+  dailyAmount: number
+}
+
+function isValidImageUrl(value?: string | null): string | null {
+  if (!value) return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith("/")) return trimmed
   try {
-    const session = await auth();
-    if (!session?.user?.email) return "You need to sign in first";
-    
-    const { data: userData, error: userError } = await supabase
-      .from('User')
-      .select('id')
-      .eq('email', session.user.email)
-      .single();
-    if (userError || !userData?.id) return "User Not Found";
-    
-    const { data: collaData, error: collaError } = await supabase
-      .from('Collaborator')
-      .select(`
-        role,
-        DeliveryProfile (
-          deliveryCost,
-          address,
-          delivered
-        )
-      `)
-      .eq('environmentId', environmentId)
-      .eq('userId', userData.id)
-      .single();
-
-    if (collaError) return "Collaborator: " + collaError.message;
-    
-    if (collaData?.role === 'DELIVERY') {
-      
-      const { data: deliveryTask, error } = await supabase
-        .from('Dilvered')
-        .insert([
-          {
-            id: uuidv4(),
-            userId: userData.id,
-            clientName,
-            price,
-            phone,
-            image,
-            deliveryCost: collaData?.DeliveryProfile[0]?.deliveryCost,
-            address: collaData?.DeliveryProfile[0].address,
-            isReceived: false,
-            isOnline: false,
-            environmentId,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-            
-          },
-        ])
-        .select(`
-    *,
-    user:User (
-            name
-          )
-  `)
-        .order('createdAt', { ascending: true }); // optional: returns the inserted row(s)
-      if (error) return "Error;;;: " + error.message;
-
-
-      console.log("Delivery task created successfully");
-      return deliveryTask;
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString()
     }
-    
-    else return "Error -- You are not a delivery. You're " + collaData?.role ;
-  } catch (err: unknown) {
-    if (err instanceof Error) return "Error----" + err.message;
-    else return "Unknown Error occurred";
+    return null
+  } catch {
+    return null
   }
 }
+
+function isValidCoord(value: unknown, min: number, max: number): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null
+  if (value < min || value > max) return null
+  return value
+}
+
+async function getAuthorizedUserAndEnv(environmentIdRaw: string) {
+  const session = await auth()
+  const email = session?.user?.email?.trim().toLowerCase()
+  if (!email) {
+    return { ok: false as const, error: "يجب تسجيل الدخول أولاً." }
+  }
+
+  const dbUser = await db.user.findUnique({
+    where: { email },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+    },
+  })
+  if (!dbUser) {
+    return { ok: false as const, error: "لم يتم العثور على حساب المستخدم." }
+  }
+
+  const environmentId = environmentIdRaw?.trim()
+  if (!environmentId) {
+    return { ok: false as const, error: "معرّف بيئة العمل مطلوب." }
+  }
+
+  const environment = await db.environment.findUnique({
+    where: { id: environmentId },
+    select: {
+      id: true,
+      ownerId: true,
+      collaborators: {
+        where: { userId: dbUser.id },
+        select: { role: true },
+      },
+    },
+  })
+
+  if (!environment) {
+    return { ok: false as const, error: "بيئة العمل غير موجودة." }
+  }
+
+  const isOwner = environment.ownerId === dbUser.id
+  const collaboratorRole = environment.collaborators[0]?.role
+  const canWrite =
+    isOwner || collaboratorRole === "ADMIN" || collaboratorRole === "DELIVERY"
+
+  if (!canWrite) {
+    return {
+      ok: false as const,
+      error: "ليس لديك صلاحية لإضافة بيانات في بيئة العمل هذه.",
+    }
+  }
+
+  return {
+    ok: true as const,
+    dbUser,
+    sessionUserName: session?.user?.name?.trim() || null,
+    environment,
+  }
+}
+
+export async function Add_Client_Only(input: AddClientOnlyInput) {
+  try {
+    const authCheck = await getAuthorizedUserAndEnv(input.environmentId)
+    if (!authCheck.ok) return authCheck
+
+    const { dbUser, environment } = authCheck
+
+    const clientName = input.clientName?.trim()
+    const phone = input.phone?.trim()
+    const address = input.address?.trim()
+
+    if (!clientName || clientName.length < 2 || clientName.length > 120) {
+      return { ok: false as const, error: "يرجى إدخال اسم عميل صحيح." }
+    }
+    if (!phone || phone.length < 6 || phone.length > 30) {
+      return { ok: false as const, error: "يرجى إدخال رقم هاتف صحيح." }
+    }
+    if (!address || address.length < 2 || address.length > 250) {
+      return { ok: false as const, error: "يرجى إدخال عنوان صحيح." }
+    }
+
+    const safeClientImage = isValidImageUrl(input.clientImage)
+    const safeIDFrontImage = isValidImageUrl(input.IDFrontImage)
+    const safeIDBackImage = isValidImageUrl(input.IDBackImage)
+    const safeLatitude = isValidCoord(input.latitude, -90, 90)
+    const safeLongitude = isValidCoord(input.longitude, -180, 180)
+
+    const createdClient = await db.client.create({
+      data: {
+        clientName,
+        clientImage: safeClientImage,
+        IDFrontImage: safeIDFrontImage,
+        IDBackImage: safeIDBackImage,
+        phone,
+        address,
+        latitude: safeLatitude,
+        longitude: safeLongitude,
+        environmentId: environment.id,
+        userId: dbUser.id,
+      },
+    })
+
+    revalidatePath("/")
+
+    return {
+      ok: true as const,
+      message: "تمت إضافة العميل بنجاح.",
+      client: createdClient,
+    }
+  } catch (err: unknown) {
+    console.error("Add_Client_Only error:", err)
+    return {
+      ok: false as const,
+      error: "حدث خطأ في الخادم أثناء إضافة العميل.",
+    }
+  }
+}
+
+export async function Add_Installment_Only(input: AddInstallmentOnlyInput) {
+  try {
+    const authCheck = await getAuthorizedUserAndEnv(input.environmentId)
+    if (!authCheck.ok) return authCheck
+
+    const { dbUser, environment } = authCheck
+
+    const clientId = input.clientId?.trim()
+    const stufName = input.stufName?.trim()
+
+    if (!clientId) {
+      return { ok: false as const, error: "يرجى اختيار العميل." }
+    }
+    if (!stufName || stufName.length < 1 || stufName.length > 120) {
+      return { ok: false as const, error: "يرجى إدخال اسم مادة أو قسط صحيح." }
+    }
+    if (typeof input.isReceived !== "boolean") {
+      return { ok: false as const, error: "حالة الاستلام غير صحيحة." }
+    }
+
+    const principalAmount = Number(input.principalAmount)
+    const profitAmount = Number(input.profitAmount)
+    const currentAmount =
+      input.currentAmount === undefined ? 0 : Number(input.currentAmount)
+    const dailyAmount = Number(input.dailyAmount)
+
+    if (
+      !Number.isSafeInteger(principalAmount) ||
+      !Number.isSafeInteger(profitAmount) ||
+      !Number.isSafeInteger(currentAmount) ||
+      !Number.isSafeInteger(dailyAmount)
+    ) {
+      return { ok: false as const, error: "يجب أن تكون المبالغ أرقاماً صحيحة." }
+    }
+
+    if (principalAmount <= 0) {
+      return { ok: false as const, error: "يجب أن يكون رأس المال أكبر من 0." }
+    }
+    if (profitAmount < 0 || currentAmount < 0) {
+      return {
+        ok: false as const,
+        error: "لا يمكن أن يكون الربح أو المبلغ الحالي سالباً.",
+      }
+    }
+    if (dailyAmount <= 0) {
+      return { ok: false as const, error: "يجب أن يكون القسط اليومي أكبر من 0." }
+    }
+
+    const totalAmount = principalAmount + profitAmount
+    if (dailyAmount > totalAmount) {
+      return {
+        ok: false as const,
+        error: "لا يمكن أن يتجاوز القسط اليومي إجمالي المبلغ المستحق.",
+      }
+    }
+
+    const client = await db.client.findFirst({
+      where: {
+        id: clientId,
+        environmentId: environment.id,
+      },
+      select: { id: true },
+    })
+
+    if (!client) {
+      return {
+        ok: false as const,
+        error: "العميل غير موجود في بيئة العمل هذه.",
+      }
+    }
+
+    const remainingAmount = Math.max(0, totalAmount - currentAmount)
+    const safeProposalImage = isValidImageUrl(input.proposalImage)
+
+    const createdInstallment = await db.installment.create({
+      data: {
+        stufName,
+        proposalImage: safeProposalImage,
+        isReceived: input.isReceived,
+        principalAmount,
+        profitAmount,
+        currentAmount,
+        dailyAmount,
+        remainingAmount,
+        clientId: client.id,
+        environmentId: environment.id,
+        userId: dbUser.id,
+      },
+    })
+
+    revalidatePath("/")
+
+    return {
+      ok: true as const,
+      message: "تمت إضافة القسط بنجاح.",
+      installment: createdInstallment,
+    }
+  } catch (err: unknown) {
+    console.error("Add_Installment_Only error:", err)
+    return {
+      ok: false as const,
+      error: "حدث خطأ في الخادم أثناء إضافة القسط.",
+    }
+  }
+}
+
+export async function Get_Clients(environmentIdRaw: string) {
+  try {
+    const authCheck = await getAuthorizedUserAndEnv(environmentIdRaw)
+    if (!authCheck.ok) return authCheck
+
+    const { environment } = authCheck
+
+    const clients = await db.client.findMany({
+      where: {
+        environmentId: environment.id,
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
+      select: {
+        id: true,
+        clientName: true,
+        clientImage: true,
+        phone: true,
+        address: true,
+        latitude: true,
+        longitude: true,
+        createdAt: true,
+        installments: {
+          orderBy: {
+            createdAt: "desc",
+          },
+          select: {
+            id: true,
+            stufName: true,
+            isReceived: true,
+            principalAmount: true,
+            profitAmount: true,
+            currentAmount: true,
+            dailyAmount: true,
+            remainingAmount: true,
+            status: true,
+            createdAt: true,
+          },
+        },
+      },
+    })
+
+    return {
+      ok: true as const,
+      clients,
+    }
+  } catch (err: unknown) {
+    console.error("Get_Clients error:", err)
+    return {
+      ok: false as const,
+      error: "حدث خطأ في الخادم أثناء جلب قائمة العملاء.",
+    }
+  }
+}
+
+
+
+
+export async function Record_Daily_Pay(params: {
+  installmentId: string
+  amountPaid: number
+  deliveryName?: string | null
+  note?: string | null
+}) {
+  try {
+    const installmentId = params.installmentId?.trim()
+    const amountPaid = Number(params.amountPaid)
+
+    if (!installmentId) {
+      return { ok: false as const, error: 'معرّف القسط غير صالح.' }
+    }
+
+    if (!Number.isFinite(amountPaid) || amountPaid <= 0) {
+      return { ok: false as const, error: 'يجب أن يكون المبلغ أكبر من صفر.' }
+    }
+
+    const installment = await db.installment.findUnique({
+      where: { id: installmentId },
+      select: {
+        id: true,
+        environmentId: true,
+        principalAmount: true,
+        profitAmount: true,
+        currentAmount: true,
+        remainingAmount: true,
+        status: true,
+      },
+    })
+
+    if (!installment) {
+      return { ok: false as const, error: 'القسط غير موجود.' }
+    }
+
+    // Authorize user & get their ID/details
+    const authCheck = await getAuthorizedUserAndEnv(installment.environmentId)
+    if (!authCheck.ok) {
+      return authCheck
+    }
+
+    const authUserId =
+      (authCheck as { dbUser?: { id?: string; name?: string | null; email?: string | null } })
+        .dbUser?.id ?? null
+
+    let dbUserName: string | null =
+      (authCheck as { dbUser?: { name?: string | null } }).dbUser?.name?.trim() ||
+      null
+    let dbUserEmail: string | null =
+      (authCheck as { dbUser?: { email?: string | null } }).dbUser?.email?.trim() ||
+      null
+
+    if (authUserId && (!dbUserName || !dbUserEmail)) {
+      const foundUser = await db.user.findUnique({
+        where: { id: authUserId },
+        select: { name: true, email: true },
+      })
+      dbUserName = dbUserName || foundUser?.name?.trim() || null
+      dbUserEmail = dbUserEmail || foundUser?.email?.trim() || null
+    }
+
+    const resolvedDeliveryName =
+      params.deliveryName?.trim() ||
+      dbUserName ||
+      dbUserEmail ||
+      authUserId ||
+      null
+
+    // Strict start-of-day to end-of-day window in server local time
+    const now = new Date()
+    const startOfDay = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+      0,
+      0,
+      0,
+      0
+    )
+    const endOfDay = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+      23,
+      59,
+      59,
+      999
+    )
+
+    const existingTodayPay = await db.dailyPays.findFirst({
+      where: {
+        installmentId,
+        createdAt: {
+          gte: startOfDay,
+          lte: endOfDay,
+        },
+      },
+      select: { id: true },
+    })
+
+    if (existingTodayPay) {
+      return {
+        ok: false as const,
+        error:
+          'تم تسجيل دفعة لهذا القسط اليوم بالفعل. يُسمح بدفعة واحدة فقط في اليوم.',
+      }
+    }
+
+    const nextCurrentAmount = Number(installment.currentAmount || 0) + amountPaid
+    const totalContract =
+      Number(installment.principalAmount || 0) + Number(installment.profitAmount || 0)
+    const nextRemainingAmount = Math.max(0, totalContract - nextCurrentAmount)
+    const nextStatus = nextRemainingAmount === 0 ? 'COMPLETED' : 'ACTIVE'
+
+    const [createdPayment, updatedInstallment] = await Promise.all([
+      db.dailyPays.create({
+        data: {
+          installmentId,
+          amountPaid,
+          deliveryName: resolvedDeliveryName,
+          note: params.note?.trim() || null,
+        },
+        select: {
+          id: true,
+          amountPaid: true,
+          deliveryName: true,
+          note: true,
+          createdAt: true,
+          installmentId: true,
+        },
+      }),
+      db.installment.update({
+        where: { id: installment.id },
+        data: {
+          currentAmount: nextCurrentAmount,
+          remainingAmount: nextRemainingAmount,
+          status: nextStatus,
+        },
+        select: {
+          id: true,
+          currentAmount: true,
+          remainingAmount: true,
+          status: true,
+        },
+      }),
+    ])
+
+    return {
+      ok: true as const,
+      payment: createdPayment,
+      installment: updatedInstallment,
+    }
+  } catch (err: unknown) {
+    console.error('Record_Daily_Pay error:', err)
+    return {
+      ok: false as const,
+      error: 'حدث خطأ أثناء تسجيل الدفعة اليومية.',
+    }
+  }
+}
+const MONGO_OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/
+
+async function resolveDeliveryNames<T extends { deliveryName?: string | null }>(
+  records: T[]
+): Promise<T[]> {
+  if (!Array.isArray(records) || records.length === 0) {
+    return records
+  }
+
+  const idsToLookup = Array.from(
+    new Set(
+      records
+        .map((r) => r.deliveryName?.trim())
+        .filter((val): val is string => Boolean(val && MONGO_OBJECT_ID_REGEX.test(val)))
+    )
+  )
+
+  if (idsToLookup.length === 0) {
+    return records
+  }
+
+  const users = await db.user.findMany({
+    where: {
+      id: { in: idsToLookup },
+    },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+    },
+  })
+
+  const nameById = new Map<string, string>()
+  for (const u of users) {
+    const display = u.name?.trim() || u.email?.trim()
+    if (display) {
+      nameById.set(u.id, display)
+    }
+  }
+
+  return records.map((record) => {
+    const raw = record.deliveryName?.trim()
+    if (raw && nameById.has(raw)) {
+      return {
+        ...record,
+        deliveryName: nameById.get(raw)!,
+      }
+    }
+    return record
+  })
+}
+
+export async function Get_Daily_Pays(params: {
+  environmentId: string
+  clientId?: string
+  installmentId?: string
+}) {
+  try {
+    const authCheck = await getAuthorizedUserAndEnv(params.environmentId)
+    if (!authCheck.ok) return authCheck
+
+    const { environment } = authCheck
+    const clientId = params.clientId?.trim()
+    const installmentId = params.installmentId?.trim()
+
+    if (installmentId) {
+      const installment = await db.installment.findFirst({
+        where: {
+          id: installmentId,
+          ...(clientId ? { clientId } : {}),
+          environmentId: environment.id,
+        },
+        select: {
+          id: true,
+          stufName: true,
+          principalAmount: true,
+          profitAmount: true,
+          currentAmount: true,
+          dailyAmount: true,
+          remainingAmount: true,
+          status: true,
+          client: {
+            select: {
+              id: true,
+              clientName: true,
+              phone: true,
+            },
+          },
+          dailyPays: {
+            orderBy: {
+              createdAt: "desc",
+            },
+            select: {
+              id: true,
+              amountPaid: true,
+              deliveryName: true,
+              note: true,
+              createdAt: true,
+            },
+          },
+        },
+      })
+
+      if (!installment) {
+        return {
+          ok: false as const,
+          error: "القسط المطلوب غير موجود في بيئة العمل هذه.",
+        }
+      }
+
+      const resolvedBase = await resolveDeliveryNames(installment.dailyPays)
+      const resolvedPayments = resolvedBase.map((pay) => ({
+        ...pay,
+        clientId: installment.client?.id ?? null,
+        clientName: installment.client?.clientName?.trim() || null,
+        clientPhone: installment.client?.phone ?? null,
+        stufName: installment.stufName,
+        installment: {
+          id: installment.id,
+          stufName: installment.stufName,
+          remainingAmount: installment.remainingAmount,
+          client: installment.client,
+        },
+      }))
+
+      return {
+        ok: true as const,
+        payments: resolvedPayments,
+        installment: {
+          ...installment,
+          dailyPays: resolvedPayments,
+        },
+      }
+    }
+
+    const payments = await db.dailyPays.findMany({
+      where: {
+        installment: {
+          environmentId: environment.id,
+          ...(clientId ? { clientId } : {}),
+        },
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
+      select: {
+        id: true,
+        amountPaid: true,
+        deliveryName: true,
+        note: true,
+        createdAt: true,
+        installment: {
+          select: {
+            id: true,
+            stufName: true,
+            remainingAmount: true,
+            client: {
+              select: {
+                id: true,
+                clientName: true,
+                phone: true,
+              },
+            },
+          },
+        },
+      },
+    })
+
+    const resolvedBase = await resolveDeliveryNames(payments)
+    const resolvedPayments = resolvedBase.map((pay) => ({
+      ...pay,
+      clientId: pay.installment?.client?.id ?? null,
+      clientName: pay.installment?.client?.clientName?.trim() || null,
+      clientPhone: pay.installment?.client?.phone ?? null,
+      stufName: pay.installment?.stufName ?? null,
+    }))
+
+    return {
+      ok: true as const,
+      payments: resolvedPayments,
+    }
+  } catch (err: unknown) {
+    console.error("Get_Daily_Pays error:", err)
+    return {
+      ok: false as const,
+      error: "حدث خطأ في الخادم أثناء جلب سجل الدفعات اليومية.",
+    }
+  }
+}
+
+
+
+
+
+
+
+
 
 export async function GET_DELIVERY_TASKS(environmentId: string, day?: number, month?: number) {
   try {
@@ -477,127 +1656,3 @@ export async function GET_DELIVERY_TASKS(environmentId: string, day?: number, mo
   }
 }
 
-
-type UpdateDeliveryTask = {
-  id: string;
-  clientName?: string;
-  price?: number;
-  phone?: string;
-  image?: string;
-  isReceived?: boolean;
-  isOnline?: boolean;
-  deliveryCost?: number;
-  address?: string;
-};
-
-export async function UPDATE_DELIVERY_TASK(id: string, updates: Partial<UpdateDeliveryTask>, environmentId: string) {
-  try {
-    const session = await auth();
-    if (!session?.user?.email) return "You need to sign in first";
-
-    const userPromise = supabase
-      .from('User')
-      .select('id')
-      .eq('email', session.user.email)
-      .single();
-      
-    const collaPromise = supabase
-      .from('Collaborator')
-      .select(`role`)
-      .eq('userId', session.user.id)
-      .eq('environmentId', environmentId)
-      .limit(1);
-    
-    const EnvPromise = supabase
-      .from('Environment')
-      .select(`
-        ownerId
-      `)
-      .eq('_id', environmentId)
-      .single();
-
-    // Use Promise.all to execute both promises concurrently
-    const [userResult, collaResult, EnvResult] = await Promise.all([userPromise, collaPromise, EnvPromise]);
-
-    const { data: userData, error: userError } = userResult;
-    const { data: EnvData, error: EnvError } = EnvResult;
-    const { data: collaData, error: collaError } = collaResult;
-
-    if (userError || !userData?.id) return "User" + userError!.message;
-    if (EnvError || !EnvData) return "Environment" + EnvError.message;
-    if (collaError) return "Collaborator" + collaError.message;
-
-    const isOwner = EnvData.ownerId === userData.id;
-    if (!isOwner && (!collaData || ['VIEWER', 'DELIVERY'].includes(collaData[0].role))) {
-      return "Oh sorry, You are not allowed to update";
-    }
-    const updated = await supabase
-      .from('Dilvered')
-      .update(updates)
-      .eq('id', id)
-      .select(`*, user:User(name)`)
-      .single()
-    if (updated.error) return "Error updating task: " + updated.error.message
-    return updated;
-  } catch (err) {
-    if (err instanceof Error) return err.message; // Return the actual message
-    return "Failed to update task";
-  }
-}
-
-
-export async function DELETE_DELIVERY_TASK(id: string, environmentId: string) {
-  try {
-    const session = await auth();
-    if (!session?.user?.email) return "You need to sign in first";
-
-    // Get the user ID by email
-    const userPromise = supabase
-      .from("User")
-      .select("id")
-      .eq("email", session.user.email)
-      .single();
-
-
-    // Get the environment and check if user is the owner or admin collaborator
-    const envPromise = supabase
-      .from("Environment")
-      .select(`
-        ownerId,
-        collaborators:Collaborator (
-          role
-        )
-      `)
-      .eq("_id", environmentId)
-      .single();
-
-        const [userResult,  EnvResult] = await Promise.all([userPromise,  envPromise]);
-
-        const { data: userData, error: userError } = userResult;
-        const { data: envData, error: envError } = EnvResult;
-    
-        if (envError || !envData) return "Environment ID Is Not Found";
-        if (userError || !userData?.id) return "User Not Found";
-
-    const isOwner = envData.ownerId === userData.id;
-    const collaboratorRole = envData.collaborators?.[0]?.role;
-
-    if (isOwner || collaboratorRole === "ADMIN") {
-      // Delete the task
-      const { data: deletedTask, error: deleteError } = await supabase
-        .from("Dilvered")
-        .delete()
-        .eq("id", id)
-        .select()
-        .single();
-
-      if (deleteError) return "Error deleting task: " + deleteError.message;
-      return deletedTask;
-    }
-
-    return "Oh sorry, You are not allowed to delete";
-  } catch (err) {
-    if (err instanceof Error) return err.message;
-    return "Failed to delete task";
-  }
-}

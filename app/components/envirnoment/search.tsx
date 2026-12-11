@@ -42,16 +42,16 @@ export default function Search() {
   }, [name]);
 
   return (
-    <div className="mt-1 relative">
+    <div className="mt-1 relative ">
       <Input
         type="text"
         placeholder="Search for environment"
         value={name}
         onChange={(e) => setName(e.target.value)}
-        className=""
+        className="bg-slate-50 border rounded-2xl h-11 font-medium border-blue-200 shadow-md p-3"
       />
       {name !== "" || !name || envirnoments ? (
-        <div className="absolute top-16 left-3">
+        <div className="absolute top-16 left-3 bg-slate-200 shadow-sm shadow-blue-200">
           <ul className="space-y-2">
 
             {envirnoments && envirnoments!.map((item) => (
@@ -61,10 +61,10 @@ export default function Search() {
                 return
               }} key={item.id} className="p-2 border rounded-md cursor-pointer">
                 <p>
-                  <span className="font-bold text-sm text-start">Name:</span> {item.name}
+                  <span className="font-bold text-sm text-start text-blue-700">Name:</span> {item.name}
                 </p>
                 <p>
-                  <span className="font-bold text-sm text-start">Owner:</span> {item.owner.name}
+                  <span className="font-bold text-sm text-start text-blue-700">Owner:</span> {item.owner.name}
                 </p>
               </button>
             ))}
