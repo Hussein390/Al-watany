@@ -15,7 +15,7 @@ export default function Header() {
         <SessionProvider>
           <Profile />
         </SessionProvider>
-        {isAllowed === true ? <Search /> : ''}
+        <Search />
       </div>
       {isAllowed === true ?
         <div className="lg:flex items-center gap-x-3 pb-0 hidden">
