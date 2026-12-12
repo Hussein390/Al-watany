@@ -20,6 +20,8 @@ export default function Header() {
       {isAllowed === true ?
         <div className="lg:flex items-center gap-x-3 pb-0 hidden">
           <Link href={'/tasks'} className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-2  hover:bg-stone-100 delay-75 cursor-pointer rounded-md delay-100" >Received Tasks</Link>
+          <Link href={'/client-mangement'} className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-2  hover:bg-stone-100 delay-75 cursor-pointer " >Client Mangement</Link>
+          <Link href={'/'} className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-2  hover:bg-stone-100 delay-75 cursor-pointer " >Home</Link>
           <Envirnoment />
         </div>
         : ''

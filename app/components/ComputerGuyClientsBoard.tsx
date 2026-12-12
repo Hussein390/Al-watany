@@ -188,14 +188,15 @@ function getClientSummary(client: ComputerGuyClient) {
   let totalTaken = 0
   let totalPaid = 0
   let totalUnpaid = 0
+  let totalProfit = 0
   let totalPaidDays = 0
   let totalUnpaidDays = 0
 
   const itemsTaken: string[] = []
 
   for (const inst of client.installments ?? []) {
-    const contractTotal =
-      Number(inst.principalAmount || 0) + Number(inst.profitAmount || 0)
+    const profit = Number(inst.profitAmount || 0)
+    const contractTotal = Number(inst.principalAmount || 0) + profit
     const paid = Number(inst.currentAmount || 0)
     const remaining = Math.max(
       0,
@@ -207,6 +208,7 @@ function getClientSummary(client: ComputerGuyClient) {
     totalTaken += contractTotal
     totalPaid += paid
     totalUnpaid += remaining
+    totalProfit += profit
     if (inst.stufName) itemsTaken.push(inst.stufName)
 
     const dayInfo = getInstallmentDaysInfo(inst)
@@ -218,6 +220,7 @@ function getClientSummary(client: ComputerGuyClient) {
     totalTaken,
     totalPaid,
     totalUnpaid,
+    totalProfit,
     totalPaidDays,
     totalUnpaidDays,
     itemsTaken,
@@ -321,9 +324,10 @@ export default function ComputerGuyClientsBoard({
         acc.taken += s.totalTaken
         acc.paid += s.totalPaid
         acc.unpaid += s.totalUnpaid
+        acc.profit += s.totalProfit
         return acc
       },
-      { taken: 0, paid: 0, unpaid: 0 }
+      { taken: 0, paid: 0, unpaid: 0, profit: 0 }
     )
   }, [filteredClients])
 
@@ -466,7 +470,7 @@ export default function ComputerGuyClientsBoard({
       </div>
 
       {/* Overall Summary Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 print:hidden">
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 print:hidden">
         <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
           <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2">عدد العملاء</p>
           <p className="text-lg font-bold text-slate-900 mt-1">
@@ -489,6 +493,13 @@ export default function ComputerGuyClientsBoard({
           <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2">إجمالي ما لم يدفعوه</p>
           <p className="text-lg font-bold text-rose-700 mt-1">
             {boardTotals.unpaid.toLocaleString('en-US')}
+          </p>
+        </div>
+
+        <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
+          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2">الربح</p>
+          <p className="text-lg font-bold text-green-700 mt-1">
+            {boardTotals.profit.toLocaleString('en-US')}
           </p>
         </div>
       </div>
