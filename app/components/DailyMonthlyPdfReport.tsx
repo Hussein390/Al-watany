@@ -40,7 +40,7 @@ export interface MonthlyReportClient {
 export type DailyMonthlyReportMode = 'ALL_PREVIOUS_MONTHS' | 'SINGLE_CLIENT'
 
 interface DailyMonthlyReportProps {
-  clients: MonthlyReportClient[]
+  clients?: MonthlyReportClient[] | null
   initialMode?: DailyMonthlyReportMode
   initialClientId?: string
   initialMonthKey?: string
@@ -66,6 +66,16 @@ interface InstallmentSummaryItem {
   remainingAmount: number
   dailyAmount: number
   status: string
+}
+
+function normalizeClientsList(input: unknown): MonthlyReportClient[] {
+  if (Array.isArray(input)) return input as MonthlyReportClient[]
+  if (input && typeof input === 'object') {
+    const obj = input as { clients?: unknown; data?: unknown }
+    if (Array.isArray(obj.clients)) return obj.clients as MonthlyReportClient[]
+    if (Array.isArray(obj.data)) return obj.data as MonthlyReportClient[]
+  }
+  return []
 }
 
 function parseSafeDate(value: string | Date | null | undefined): Date | null {
@@ -119,7 +129,8 @@ function formatFullDateLabel(value: string | Date | null | undefined): string {
   })
 }
 
-function buildMonthOptions(clients: MonthlyReportClient[]): MonthOption[] {
+function buildMonthOptions(clientsInput: unknown): MonthOption[] {
+  const safeClients = normalizeClientsList(clientsInput)
   const now = new Date()
   const currentYear = now.getFullYear()
   const currentMonth = now.getMonth()
@@ -127,8 +138,8 @@ function buildMonthOptions(clients: MonthlyReportClient[]): MonthOption[] {
   let earliestYear = currentYear
   let earliestMonth = Math.max(0, currentMonth - 5)
 
-  for (const client of clients) {
-    const cDate = parseSafeDate(client.createdAt)
+  for (const client of safeClients) {
+    const cDate = parseSafeDate(client?.createdAt)
     if (cDate) {
       const y = cDate.getFullYear()
       const m = cDate.getMonth()
@@ -138,8 +149,12 @@ function buildMonthOptions(clients: MonthlyReportClient[]): MonthOption[] {
       }
     }
 
-    for (const inst of client.installments ?? []) {
-      const iDate = parseSafeDate(inst.createdAt)
+    const installments = Array.isArray(client?.installments)
+      ? client.installments
+      : []
+
+    for (const inst of installments) {
+      const iDate = parseSafeDate(inst?.createdAt)
       if (iDate) {
         const y = iDate.getFullYear()
         const m = iDate.getMonth()
@@ -149,8 +164,9 @@ function buildMonthOptions(clients: MonthlyReportClient[]): MonthOption[] {
         }
       }
 
-      for (const pay of inst.dailyPays ?? []) {
-        const pDate = parseSafeDate(pay.createdAt)
+      const dailyPays = Array.isArray(inst?.dailyPays) ? inst.dailyPays : []
+      for (const pay of dailyPays) {
+        const pDate = parseSafeDate(pay?.createdAt)
         if (pDate) {
           const y = pDate.getFullYear()
           const m = pDate.getMonth()
@@ -224,8 +240,11 @@ function getClientMonthBreakdown(
   let overallProfit = 0
 
   const installmentSummaries: InstallmentSummaryItem[] = []
+  const installments = Array.isArray(client?.installments)
+    ? client.installments
+    : []
 
-  for (const inst of client.installments ?? []) {
+  for (const inst of installments) {
     const profitAmount = Number(inst.profitAmount || 0)
     const totalPrice = Number(inst.principalAmount || 0) + profitAmount
     const totalPaid = Number(inst.currentAmount || 0)
@@ -252,7 +271,8 @@ function getClientMonthBreakdown(
       status: inst.status || '',
     })
 
-    for (const pay of inst.dailyPays ?? []) {
+    const dailyPays = Array.isArray(inst?.dailyPays) ? inst.dailyPays : []
+    for (const pay of dailyPays) {
       const dayKey = toDayKey(pay.createdAt)
       if (!monthDaySet.has(dayKey)) continue
       const amt = Number(pay.amountPaid) || 0
@@ -285,7 +305,7 @@ function getClientMonthBreakdown(
     phone: client.phone || '',
     address: client.address || '',
     earliestTakenDate,
-    installmentNames: (client.installments ?? [])
+    installmentNames: installments
       .map((i) => i.stufName)
       .filter(Boolean)
       .join('، '),
@@ -313,7 +333,12 @@ export default function DailyMonthlyReport({
   const reportSheetRef = useRef<HTMLDivElement | null>(null)
   const [downloadingPdf, setDownloadingPdf] = useState(false)
 
-  const monthOptions = useMemo(() => buildMonthOptions(clients), [clients])
+  const safeClients = useMemo(() => normalizeClientsList(clients), [clients])
+
+  const monthOptions = useMemo(
+    () => buildMonthOptions(safeClients),
+    [safeClients]
+  )
   const previousMonthOptions = useMemo(
     () => monthOptions.filter((m) => !m.isCurrentMonth),
     [monthOptions]
@@ -328,7 +353,7 @@ export default function DailyMonthlyReport({
         : previousMonthOptions[0]?.monthKey || ''
   )
   const [pdfClientId, setPdfClientId] = useState<string>(
-    () => initialClientId || clients[0]?.id || ''
+    () => initialClientId || safeClients[0]?.id || ''
   )
   const [pdfMonthKey, setPdfMonthKey] = useState<string>(
     () => initialMonthKey || monthOptions[0]?.monthKey || ''
@@ -350,11 +375,11 @@ export default function DailyMonthlyReport({
       return
     }
 
-    const hasCurrentClient = clients.some((c) => c.id === pdfClientId)
-    if (!hasCurrentClient && clients[0]?.id) {
-      setPdfClientId(clients[0].id)
+    const hasCurrentClient = safeClients.some((c) => c.id === pdfClientId)
+    if (!hasCurrentClient && safeClients[0]?.id) {
+      setPdfClientId(safeClients[0].id)
     }
-  }, [initialClientId, clients, pdfClientId])
+  }, [initialClientId, safeClients, pdfClientId])
 
   useEffect(() => {
     if (initialMonthKey) {
@@ -388,10 +413,10 @@ export default function DailyMonthlyReport({
 
   const previousMonthPaidClientsRows = useMemo(() => {
     if (!activePreviousMonthOption) return []
-    return clients
+    return safeClients
       .map((client) => getClientMonthBreakdown(client, activePreviousMonthOption))
       .filter((row) => row.totalPaidInMonth > 0)
-  }, [clients, activePreviousMonthOption])
+  }, [safeClients, activePreviousMonthOption])
 
   const activePdfMonthOption = useMemo(() => {
     return (
@@ -402,17 +427,15 @@ export default function DailyMonthlyReport({
   }, [monthOptions, pdfMonthKey])
 
   const activePdfClient = useMemo(() => {
-    return clients.find((c) => c.id === pdfClientId) ?? clients[0] ?? null
-  }, [clients, pdfClientId])
+    return safeClients.find((c) => c.id === pdfClientId) ?? safeClients[0] ?? null
+  }, [safeClients, pdfClientId])
 
   const singleClientMonthReport = useMemo(() => {
     if (!activePdfClient || !activePdfMonthOption) return null
     return getClientMonthBreakdown(activePdfClient, activePdfMonthOption)
   }, [activePdfClient, activePdfMonthOption])
 
-  const handlePrintPdf = () => {
-    window.print()
-  }
+
 
   const handleDownloadPdfFile = async () => {
     const el = reportSheetRef.current
@@ -566,14 +589,6 @@ export default function DailyMonthlyReport({
             {downloadingPdf ? 'جاري تجهيز ملف A4...' : 'تحميل PDF (A4) ⬇️'}
           </Button>
 
-          <Button
-            type="button"
-            variant="outline"
-            onClick={handlePrintPdf}
-            className="font-bold text-xs cursor-pointer"
-          >
-            طباعة A4 🖨️
-          </Button>
 
           {onClose && (
             <button
@@ -730,7 +745,7 @@ export default function DailyMonthlyReport({
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-center text-xs">
                           <div className="p-2 rounded-lg bg-slate-50 border border-slate-300">
                             <p className="text-slate-600">السعر الكلي (عند الاشتراك)</p>
                             <p className="font-bold text-black text-sm mt-0.5">
@@ -749,6 +764,7 @@ export default function DailyMonthlyReport({
                               {row.overallRemaining.toLocaleString('en-US')}
                             </p>
                           </div>
+
                         </div>
 
                         {row.unpaidDays.length === 0 ? (
@@ -796,7 +812,7 @@ export default function DailyMonthlyReport({
                   onChange={(e) => setPdfClientId(e.target.value)}
                   className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm"
                 >
-                  {clients.map((c) => (
+                  {safeClients.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.clientName} {c.phone ? `(${c.phone})` : ''}
                     </option>
@@ -851,7 +867,8 @@ export default function DailyMonthlyReport({
                       </div>
                       <p className="text-xs text-slate-700">
                         الشهر: <strong>{activePdfMonthOption.label}</strong> • تاريخ
-                        الاشتراك: <strong>{singleClientMonthReport.earliestTakenDate}</strong>
+                        الاشتراك:{' '}
+                        <strong>{singleClientMonthReport.earliestTakenDate}</strong>
                       </p>
                     </div>
                   </div>
@@ -872,7 +889,7 @@ export default function DailyMonthlyReport({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-3 text-center">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-center">
                   <div className="p-3 rounded-xl bg-slate-50 border border-slate-300">
                     <p className="text-xs font-semibold text-slate-600">
                       المبلغ الكلي عند الاشتراك

@@ -2,7 +2,7 @@
 
 import React, { Suspense, useEffect, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
-import DailyReceivedBoard from '../components/DailyMonthlyPdfReport'
+import DailyReceivedBoard from './DailyReceived'
 
 function TasksPageInner() {
   const searchParams = useSearchParams()
