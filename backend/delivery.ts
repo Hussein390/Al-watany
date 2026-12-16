@@ -184,7 +184,9 @@ export async function Get_Environment_Overview(environmentIdRaw: string) {
               remainingAmount: true,
               status: true,
               createdAt: true,
+              user: true,
             },
+
           },
         },
       }),
@@ -1659,3 +1661,96 @@ export async function GET_DELIVERY_TASKS(environmentId: string, day?: number, mo
   }
 }
 
+
+
+
+export interface AllowedEnvironmentCreator {
+  id: string
+  name?: string | null
+  username?: string | null
+  email?: string | null
+  role?: 'DELIVERY' | 'VIEWER' | 'ADMIN' | null
+  isOwner?: boolean
+}
+
+export async function Get_Environment_Creator_Users(
+  environmentIdRaw: string
+): Promise<{
+  ok: boolean
+  users?: AllowedEnvironmentCreator[]
+  error?: string
+}> {
+  const authResult = await getAuthorizedUserAndEnv(environmentIdRaw)
+  if (!authResult.ok) {
+    return { ok: false, error: authResult.error }
+  }
+
+  const envId = authResult.environment.id
+
+  const envWithMembers = await db.environment.findUnique({
+    where: { id: envId },
+    select: {
+      ownerId: true,
+      collaborators: {
+        select: {
+          role: true,
+          user: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              // include `username: true` here only if your User model has a `username` field
+            },
+          },
+        },
+      },
+    },
+  })
+
+  if (!envWithMembers) {
+    return { ok: false, error: 'بيئة العمل غير موجودة.' }
+  }
+
+  const ownerUser = envWithMembers.ownerId
+    ? await db.user.findUnique({
+        where: { id: envWithMembers.ownerId },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          // include `username: true` here only if your User model has a `username` field
+        },
+      })
+    : null
+
+  const byId = new Map<string, AllowedEnvironmentCreator>()
+
+  if (ownerUser) {
+    byId.set(ownerUser.id, {
+      id: ownerUser.id,
+      name: ownerUser.name,
+      email: ownerUser.email,
+      isOwner: true,
+    })
+  }
+
+  for (const collab of envWithMembers.collaborators ?? []) {
+    const role = String(collab.role ?? '').trim().toUpperCase()
+    if (role !== 'ADMIN' && role !== 'VIEWER') continue // excludes DELIVERY
+    if (!collab.user?.id) continue
+
+    const existing = byId.get(collab.user.id)
+    byId.set(collab.user.id, {
+      id: collab.user.id,
+      name: collab.user.name,
+      email: collab.user.email,
+      role: role as 'ADMIN' | 'VIEWER',
+      isOwner: existing?.isOwner || collab.user.id === envWithMembers.ownerId,
+    })
+  }
+
+  return {
+    ok: true,
+    users: Array.from(byId.values()),
+  }
+}

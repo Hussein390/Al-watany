@@ -30,6 +30,10 @@ interface ClientInstallmentDetail {
   status: string
   createdAt: string | Date
   dailyPays?: DailyPayEntry[]
+  user: {
+    id: string,
+    name: string
+  }
 }
 
 interface ComputerGuyClient {
@@ -142,7 +146,15 @@ function getInstallmentDaysInfo(inst: ClientInstallmentDetail) {
     ? new Date(parsedStart.getFullYear(), parsedStart.getMonth(), parsedStart.getDate())
     : today
 
-  const clampedStart = rawStartDay > today ? today : rawStartDay
+  // Start counting from the day AFTER the installment was created
+  const nextDayAfterStart = new Date(
+    rawStartDay.getFullYear(),
+    rawStartDay.getMonth(),
+    rawStartDay.getDate() + 1
+  )
+
+  // If created today or in the future, there is no completed "next day" yet
+  const clampedStart = nextDayAfterStart > today ? today : nextDayAfterStart
 
   const lookbackStart = new Date(today)
   lookbackStart.setDate(today.getDate() - 59)
@@ -152,7 +164,7 @@ function getInstallmentDaysInfo(inst: ClientInstallmentDetail) {
   const cursor = new Date(today)
   let guard = 0
 
-  while (cursor >= effectiveStart && guard < 90) {
+  while (nextDayAfterStart <= today && cursor >= effectiveStart && guard < 90) {
     const key = toDayKey(cursor)
     const dayPayments = paymentsByDay.get(key) ?? []
     const isPaid = dayPayments.length > 0
@@ -478,26 +490,26 @@ export default function ComputerGuyClientsBoard({
           </p>
         </div>
         <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
-          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2">إجمالي ما أخذوه</p>
+          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2">الكلي</p>
           <p className="text-lg font-bold text-blue-700 mt-1">
             {boardTotals.taken.toLocaleString('en-US')}
           </p>
         </div>
         <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
-          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2">إجمالي ما دفعوه</p>
+          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2">إجمالي المدفوع</p>
           <p className="text-lg font-bold text-emerald-700 mt-1">
             {boardTotals.paid.toLocaleString('en-US')}
           </p>
         </div>
         <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
-          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2">إجمالي ما لم يدفعوه</p>
+          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2">إجمالي المتبقي</p>
           <p className="text-lg font-bold text-rose-700 mt-1">
             {boardTotals.unpaid.toLocaleString('en-US')}
           </p>
         </div>
 
         <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
-          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2">الربح</p>
+          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2"> إجمالي الربح </p>
           <p className="text-lg font-bold text-green-700 mt-1">
             {boardTotals.profit.toLocaleString('en-US')}
           </p>
@@ -574,10 +586,10 @@ export default function ComputerGuyClientsBoard({
                   </div>
                 </div>
 
-                <div className="bg-slate-50 p-2.5 rounded-xl border text-xs space-y-1">
+                <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-300  text-xs space-y-1">
                   <p className="text-slate-500 font-semibold">ما أخذوه (المواد / الأقساط):</p>
                   {summary.itemsTaken.length > 0 ? (
-                    <p className="font-bold text-slate-800 line-clamp-2">
+                    <p className="font-bold text-slate-800 line-clamp-2 border border-slate-200  w-fit rounded-2xl p-2">
                       {summary.itemsTaken.join('، ')}
                     </p>
                   ) : (
@@ -908,9 +920,15 @@ export default function ComputerGuyClientsBoard({
                               تاريخ الإضافة: {formatDateTime(inst.createdAt)}
                             </p>
                           </div>
-                          <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-white border text-slate-700">
-                            {inst.status === 'COMPLETED' ? 'مكتمل' : 'نشط'}
-                          </span>
+                          <div className="flex gap-x-2 items-center">
+                            <span className="text-xs font-bold px-2.5 py-1 rounded-full shadow-xl bg-white border border-slate-200 text-slate-700">
+                              <strong className='text-xs text-blue-700 font-bold'>المالك: </strong> {inst.user.name}
+                            </span>
+                            <span className="text-xs font-bold px-2.5 py-1 rounded-full shadow-xl bg-white border border-slate-200 text-slate-700">
+                              <strong className='text-xs text-blue-700 font-bold'>الحاله: </strong> {inst.status === 'COMPLETED' ? 'مكتمل' : 'نشط'}
+                            </span>
+
+                          </div>
                         </div>
 
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">

@@ -1,10 +1,12 @@
 'use client'
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Get_Environment_Overview } from '@/backend/delivery'
+import { Get_Environment_Creator_Users, Get_Environment_Overview } from '@/backend/delivery'
 import { DataPhones } from '../components/DataProvider'
 import { Label } from '@/components/ui/label'
 import { Button } from '@/components/ui/button'
+
+export type UserRole = 'DELIVERY' | 'VIEWER' | 'ADMIN'
 
 export interface ClientPayRecord {
   id: string
@@ -12,6 +14,15 @@ export interface ClientPayRecord {
   deliveryName?: string | null
   note?: string | null
   createdAt: string | Date
+}
+
+export interface InstallmentUserInfo {
+  id: string
+  name?: string | null
+  username?: string | null
+  email?: string | null
+  role?: UserRole | string | null
+  isOwner?: boolean
 }
 
 export interface ClientStuffInstallment {
@@ -26,6 +37,8 @@ export interface ClientStuffInstallment {
   remainingAmount: number
   status: string
   createdAt: string | Date
+  userId?: string | null
+  user?: InstallmentUserInfo | null
   dailyPays?: ClientPayRecord[]
 }
 
@@ -58,8 +71,13 @@ export interface EditClientPayload {
 export interface ClientManagementBoardProps {
   environmentId?: string
   initialClients?: ManagedClientRecord[]
+  users?: InstallmentUserInfo[]
   onUpdateClient?: (
     payload: EditClientPayload
+  ) => Promise<{ ok: boolean; error?: string }>
+  onUpdateInstallmentUser?: (
+    installmentId: string,
+    userId: string
   ) => Promise<{ ok: boolean; error?: string }>
   onDeleteClient?: (
     clientId: string
@@ -107,6 +125,25 @@ function getRemaining(inst: ClientStuffInstallment): number {
   )
 }
 
+function getUserDisplayName(
+  user?: InstallmentUserInfo | null,
+  fallbackUserId?: string | null
+): string {
+  const label =
+    user?.username?.trim() ||
+    user?.name?.trim() ||
+    user?.email?.trim() ||
+    (typeof fallbackUserId === 'string' ? fallbackUserId.trim() : '')
+  return label || 'غير محدد'
+}
+
+function isAllowedCreatorUser(user: InstallmentUserInfo): boolean {
+  if (user.isOwner) return true
+  const role = String(user.role ?? '').trim().toUpperCase()
+  if (role === 'DELIVERY') return false
+  return role === 'ADMIN' || role === 'VIEWER'
+}
+
 function getClientStats(client: ManagedClientRecord) {
   let totalContract = 0
   let totalPaid = 0
@@ -136,7 +173,9 @@ function getClientStats(client: ManagedClientRecord) {
 export default function ClientManagementBoard({
   environmentId,
   initialClients = [],
+  users: propUsers = [],
   onUpdateClient,
+  onUpdateInstallmentUser,
   onDeleteClient,
   onDeleteInstallment,
 }: ClientManagementBoardProps) {
@@ -157,11 +196,35 @@ export default function ClientManagementBoard({
   const [editIDBackImage, setEditIDBackImage] = useState<string>('')
   const [savingEdit, setSavingEdit] = useState<boolean>(false)
 
-  // Manage Stuff / Delete Client Drawer or Modal state
+  // Manage Stuff / Delete Client / Edit Installment User state
   const [managingClientId, setManagingClientId] = useState<string | null>(null)
   const [confirmDeleteClientId, setConfirmDeleteClientId] = useState<string | null>(null)
   const [confirmDeleteStuffId, setConfirmDeleteStuffId] = useState<string | null>(null)
+  const [editingUserInstId, setEditingUserInstId] = useState<string | null>(null)
+  const [selectedUserId, setSelectedUserId] = useState<string>('')
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [fetchedUsers, setFetchedUsers] = useState<InstallmentUserInfo[]>([])
+  // Only allow ADMIN, VIEWER, or environment owner (exclude DELIVERY)
+  const availableUsers = useMemo<InstallmentUserInfo[]>(() => {
+    const map = new Map<string, InstallmentUserInfo>()
+
+    for (const u of [...propUsers, ...fetchedUsers]) {
+      if (u?.id && isAllowedCreatorUser(u)) {
+        map.set(u.id, u)
+      }
+    }
+
+    for (const c of clients) {
+      for (const inst of c.installments ?? []) {
+        const u = inst.user
+        if (u?.id && isAllowedCreatorUser(u) && !map.has(u.id)) {
+          map.set(u.id, u)
+        }
+      }
+    }
+
+    return Array.from(map.values())
+  }, [propUsers, fetchedUsers, clients])
 
   const loadClients = useCallback(async () => {
     const envId = environmentId?.trim() || localStorage.getItem('envId') || ''
@@ -173,12 +236,17 @@ export default function ClientManagementBoard({
 
     setLoading(true)
     try {
+
       const res = await Get_Environment_Overview(envId)
       if (!res.ok) {
         showAlert(res.error || 'فشل جلب بيانات العملاء', false)
         return
       }
       setClients((res.clients ?? []) as ManagedClientRecord[])
+      const creatorsRes = await Get_Environment_Creator_Users(envId)
+      if (creatorsRes.ok && Array.isArray(creatorsRes.users)) {
+        setFetchedUsers(creatorsRes.users)
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       showAlert('خطأ أثناء جلب البيانات -- ' + msg, false)
@@ -312,6 +380,109 @@ export default function ClientManagementBoard({
     }
   }
 
+  const handleUpdateInstallmentUser = async (
+    clientId: string,
+    installmentId: string,
+    nextUserId: string
+  ) => {
+    const cleanInstId = String(installmentId || '').trim()
+    const cleanUserId = String(nextUserId || '').trim()
+
+    if (!cleanInstId) {
+      showAlert('معرف المادة / القسط مطلوب', false)
+      return
+    }
+    if (!cleanUserId) {
+      showAlert('يرجى اختيار المالك الجديد', false)
+      return
+    }
+
+    const matchedUser = availableUsers.find((u) => u.id === cleanUserId)
+    if (!matchedUser) {
+      showAlert('يمكن تعيين المنشئ لـ ADMIN أو VIEWER أو مالك البيئة فقط', false)
+      return
+    }
+
+    const previousClients = clients
+    setBusyId(cleanInstId)
+
+    setClients((prev) =>
+      prev.map((c) =>
+        c.id === clientId
+          ? {
+            ...c,
+            installments: (c.installments ?? []).map((inst) =>
+              inst.id === cleanInstId
+                ? {
+                  ...inst,
+                  userId: cleanUserId,
+                  user: matchedUser,
+                }
+                : inst
+            ),
+          }
+          : c
+      )
+    )
+
+    try {
+      if (onUpdateInstallmentUser) {
+        const result = await onUpdateInstallmentUser(cleanInstId, cleanUserId)
+        if (!result.ok) {
+          setClients(previousClients)
+          showAlert(result.error || 'فشل تعديل مستخدم القسط', false)
+          return
+        }
+      } else {
+        const res = await fetch('/api/clients/update-id', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            installmentId: cleanInstId,
+            id: cleanInstId,
+            userId: cleanUserId,
+          }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || data?.ok === false) {
+          setClients(previousClients)
+          showAlert(data?.error || 'فشل تعديل مستخدم القسط', false)
+          return
+        }
+
+        if (data?.user) {
+          setClients((prev) =>
+            prev.map((c) =>
+              c.id === clientId
+                ? {
+                  ...c,
+                  installments: (c.installments ?? []).map((inst) =>
+                    inst.id === cleanInstId
+                      ? {
+                        ...inst,
+                        userId: data.user.id ?? cleanUserId,
+                        user: data.user,
+                      }
+                      : inst
+                  ),
+                }
+                : c
+            )
+          )
+        }
+      }
+
+      setEditingUserInstId(null)
+      showAlert('تم تحديث المستخدم المنشئ للمادة بنجاح', true)
+    } catch (err) {
+      setClients(previousClients)
+      const msg = err instanceof Error ? err.message : String(err)
+      showAlert('خطأ أثناء تحديث مستخدم القسط -- ' + msg, false)
+    } finally {
+      setBusyId(null)
+    }
+  }
+
   const handleDeleteEntireClient = async (clientId: string) => {
     const previousClients = clients
     setBusyId(clientId)
@@ -320,6 +491,7 @@ export default function ClientManagementBoard({
     setClients((prev) => prev.filter((c) => c.id !== clientId))
     if (managingClientId === clientId) {
       setManagingClientId(null)
+      setEditingUserInstId(null)
     }
     setConfirmDeleteClientId(null)
 
@@ -381,6 +553,9 @@ export default function ClientManagementBoard({
       )
     )
     setConfirmDeleteStuffId(null)
+    if (editingUserInstId === cleanInstId) {
+      setEditingUserInstId(null)
+    }
 
     try {
       if (onDeleteInstallment) {
@@ -427,7 +602,7 @@ export default function ClientManagementBoard({
             إدارة العملاء والمواد (تعديل وحذف)
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            تعديل معلومات العميل، حذف مادة أو قسط محدد للعميل، أو حذف العميل بالكامل مع مواده.
+            تعديل معلومات العميل، تعديل المستخدم المنشئ للقسط، حذف مادة أو قسط محدد للعميل، أو حذف العميل بالكامل مع مواده.
           </p>
         </div>
 
@@ -501,7 +676,7 @@ export default function ClientManagementBoard({
                       </p>
                       {client.address && (
                         <p className="text-xs text-slate-500 truncate mt-0.5">
-                          العنوان: {client.address}
+                          العنوان: {client.address.slice(0, 35)}
                         </p>
                       )}
                     </div>
@@ -525,6 +700,7 @@ export default function ClientManagementBoard({
                       variant="outline"
                       onClick={() => {
                         setConfirmDeleteStuffId(null)
+                        setEditingUserInstId(null)
                         setManagingClientId(client.id)
                       }}
                       disabled={isBusy}
@@ -553,7 +729,7 @@ export default function ClientManagementBoard({
                 {/* Client Financial Snapshot */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
                   <div className="p-2 rounded-xl bg-white border border-slate-200">
-                    <p className="text-slate-500">إجمالي العقود</p>
+                    <p className="text-slate-500"> الكلي</p>
                     <p className="font-bold text-slate-900 mt-0.5">
                       {formatMoney(stats.totalContract)}
                     </p>
@@ -673,45 +849,7 @@ export default function ClientManagementBoard({
               />
             </div>
 
-            <div className="space-y-1">
-              <Label htmlFor="editClientImage">رابط صورة العميل</Label>
-              <input
-                id="editClientImage"
-                type="text"
-                dir="ltr"
-                value={editClientImage}
-                onChange={(e) => setEditClientImage(e.target.value)}
-                placeholder="https://..."
-                className="w-full p-2.5 border border-slate-300 rounded-xl bg-slate-50 text-black text-xs"
-              />
-            </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <Label htmlFor="editIDFront">رابط الهوية (الوجه)</Label>
-                <input
-                  id="editIDFront"
-                  type="text"
-                  dir="ltr"
-                  value={editIDFrontImage}
-                  onChange={(e) => setEditIDFrontImage(e.target.value)}
-                  placeholder="https://..."
-                  className="w-full p-2.5 border border-slate-300 rounded-xl bg-slate-50 text-black text-xs"
-                />
-              </div>
-              <div className="space-y-1">
-                <Label htmlFor="editIDBack">رابط الهوية (الظهر)</Label>
-                <input
-                  id="editIDBack"
-                  type="text"
-                  dir="ltr"
-                  value={editIDBackImage}
-                  onChange={(e) => setEditIDBackImage(e.target.value)}
-                  placeholder="https://..."
-                  className="w-full p-2.5 border border-slate-300 rounded-xl bg-slate-50 text-black text-xs"
-                />
-              </div>
-            </div>
 
             <div className="flex items-center justify-end gap-2 pt-3 border-t">
               <Button
@@ -735,13 +873,14 @@ export default function ClientManagementBoard({
         </div>
       )}
 
-      {/* Client Stuff / Installments Manager Modal (Delete Individual Stuff) */}
+      {/* Client Stuff / Installments Manager Modal (Edit Creator User & Delete Individual Stuff) */}
       {managingClient && (
         <div
           className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
           onClick={() => {
             setManagingClientId(null)
             setConfirmDeleteStuffId(null)
+            setEditingUserInstId(null)
           }}
         >
           <div
@@ -754,7 +893,7 @@ export default function ClientManagementBoard({
                   مواد وأقساط العميل: {managingClient.clientName}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  يمكنك حذف أي مادة أو قسط تابع لهذا العميل بشكل مستقل.
+                  يمكنك تعديل المستخدم المنشئ لأي مادة (المشرف، المشاهد، أو مالك البيئة فقط) أو حذفها بشكل مستقل.
                 </p>
               </div>
               <button
@@ -762,6 +901,7 @@ export default function ClientManagementBoard({
                 onClick={() => {
                   setManagingClientId(null)
                   setConfirmDeleteStuffId(null)
+                  setEditingUserInstId(null)
                 }}
                 className="text-xs font-bold text-slate-500 hover:text-slate-900 cursor-pointer"
               >
@@ -780,7 +920,9 @@ export default function ClientManagementBoard({
                   const paid = Number(inst.currentAmount || 0)
                   const rem = getRemaining(inst)
                   const isConfirming = confirmDeleteStuffId === inst.id
+                  const isEditingUser = editingUserInstId === inst.id
                   const isBusy = busyId === inst.id
+                  const creatorName = getUserDisplayName(inst.user, inst.userId)
 
                   return (
                     <div
@@ -800,21 +942,117 @@ export default function ClientManagementBoard({
                               {formatMoney(inst.profitAmount)}
                             </strong>
                           </p>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            المالك: <strong className="text-slate-700">{creatorName}</strong>
+                          </p>
                         </div>
 
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={isBusy}
-                          onClick={() =>
-                            setConfirmDeleteStuffId(isConfirming ? null : inst.id)
-                          }
-                          className="text-xs font-bold bg-white hover:bg-rose-50 text-rose-700 border-rose-200 cursor-pointer"
-                        >
-                          حذف المادة
-                        </Button>
+                        <div className="flex items-center gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setConfirmDeleteStuffId(null)
+                              if (isEditingUser) {
+                                setEditingUserInstId(null)
+                              } else {
+                                setEditingUserInstId(inst.id)
+                                const currentIsAllowed = inst.user && isAllowedCreatorUser(inst.user)
+                                setSelectedUserId(
+                                  currentIsAllowed && inst.user?.id
+                                    ? inst.user.id
+                                    : availableUsers[0]?.id || ''
+                                )
+                              }
+                            }}
+                            className="text-xs font-bold bg-white hover:bg-blue-50 text-blue-700 border-blue-200 cursor-pointer"
+                          >
+                            تعديل المالك
+                          </Button>
+
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setEditingUserInstId(null)
+                              setConfirmDeleteStuffId(isConfirming ? null : inst.id)
+                            }}
+                            className="text-xs font-bold bg-white hover:bg-rose-50 text-rose-700 border-rose-200 cursor-pointer"
+                          >
+                            حذف المادة
+                          </Button>
+                        </div>
                       </div>
+
+                      {isEditingUser && (
+                        <div className="pt-2 border-t border-blue-200 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 flex-1 min-w-[210px]">
+                            <label
+                              htmlFor={`inst-creator-${inst.id}`}
+                              className="text-xs font-bold text-blue-950 shrink-0"
+                            >
+                              المالك الجديد:
+                            </label>
+                            {availableUsers.length > 0 ? (
+                              <select
+                                id={`inst-creator-${inst.id}`}
+                                value={selectedUserId}
+                                onChange={(e) => setSelectedUserId(e.target.value)}
+                                className="flex-1 p-1.5 text-xs font-bold bg-white border border-blue-300 rounded-lg text-slate-900"
+                              >
+                                {availableUsers.map((u) => (
+                                  <option key={u.id} value={u.id}>
+                                    {getUserDisplayName(u, u.id)}
+                                    {u.isOwner
+                                      ? ' (مالك)'
+                                      : u.role === 'ADMIN'
+                                        ? ' (مشرف)'
+                                        : u.role === 'VIEWER'
+                                          ? ' (مشاهد)'
+                                          : ''}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span className="text-xs text-rose-700 font-bold">
+                                لا يوجد مشرفون أو مشاهدون متاحون حالياً
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={isBusy || !selectedUserId.trim() || availableUsers.length === 0}
+                              onClick={() =>
+                                void handleUpdateInstallmentUser(
+                                  managingClient.id,
+                                  inst.id,
+                                  selectedUserId
+                                )
+                              }
+                              className="bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+                            >
+                              {isBusy ? 'جاري الحفظ...' : 'حفظ التغيير'}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={isBusy}
+                              onClick={() => setEditingUserInstId(null)}
+                              className="bg-white text-xs font-bold cursor-pointer"
+                            >
+                              إلغاء
+                            </Button>
+                          </div>
+                        </div>
+                      )}
 
                       {isConfirming && (
                         <div className="pt-2 border-t border-rose-200 flex flex-wrap items-center justify-between gap-2">

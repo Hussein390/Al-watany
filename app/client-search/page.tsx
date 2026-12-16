@@ -79,12 +79,19 @@ function buildDayBreakdown(installment: LookupInstallment) {
     ? new Date(parsedStart.getFullYear(), parsedStart.getMonth(), parsedStart.getDate())
     : today
 
-  const startDay = rawStartDay > today ? today : rawStartDay
+  // Start counting from the day AFTER installment creation
+  const nextDayAfterStart = new Date(
+    rawStartDay.getFullYear(),
+    rawStartDay.getMonth(),
+    rawStartDay.getDate() + 1
+  )
 
-  // Show up to the latest 60 days from installment start through today
+  const clampedStart = nextDayAfterStart > today ? today : nextDayAfterStart
+
+  // Show up to the latest 60 days from the next day after start through today
   const maxLookback = new Date(today)
   maxLookback.setDate(today.getDate() - 59)
-  const effectiveStart = startDay > maxLookback ? startDay : maxLookback
+  const effectiveStart = clampedStart > maxLookback ? clampedStart : maxLookback
 
   const days: {
     dayKey: string
@@ -96,7 +103,7 @@ function buildDayBreakdown(installment: LookupInstallment) {
   const cursor = new Date(today)
   let safetyCounter = 0
 
-  while (cursor >= effectiveStart && safetyCounter < 90) {
+  while (nextDayAfterStart <= today && cursor >= effectiveStart && safetyCounter < 90) {
     const key = toDayKey(cursor)
     const paidAmount = paidByDay[key] || 0
     days.push({
