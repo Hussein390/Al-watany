@@ -42,6 +42,8 @@ interface DailyCutFormProps {
   onSuccess?: () => void
 }
 
+const DAY_PRESETS = [1, 3, 5, 7, 15]
+
 function toLocalDayKey(value: string | Date | null | undefined): string {
   if (!value) return ''
   const d = value instanceof Date ? value : new Date(value)
@@ -50,6 +52,39 @@ function toLocalDayKey(value: string | Date | null | undefined): string {
   const m = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
   return `${y}-${m}-${day}`
+}
+
+function addDaysToDayKey(dayKey: string, offsetDays: number): string {
+  const [y, m, d] = dayKey.split('-').map(Number)
+  if (!y || !m || !d) return dayKey
+  const dt = new Date(y, m - 1, d + offsetDays)
+  return toLocalDayKey(dt)
+}
+
+function extractDateFromNote(note?: string | null): string {
+  if (!note) return ''
+  const match = note.match(/(\d{4}-\d{2}-\d{2})/)
+  return match ? match[1] : ''
+}
+
+function getInstallmentCoverageEndKey(
+  inst: CollectorInstallmentOption | null | undefined,
+  todayKey: string,
+  coveredUntilMap: Record<string, string>
+): string {
+  if (!inst) return ''
+  let maxKey = coveredUntilMap[inst.id] || ''
+  for (const pay of inst.dailyPays ?? []) {
+    const key = toLocalDayKey(pay.createdAt)
+    if (key >= todayKey && key > maxKey) {
+      maxKey = key
+    }
+    const noteDate = extractDateFromNote(pay.note)
+    if (noteDate >= todayKey && noteDate > maxKey) {
+      maxKey = noteDate
+    }
+  }
+  return maxKey
 }
 
 function resolveCollectorName(
@@ -138,6 +173,16 @@ function buildMapUrls(client: ClientWithInstallmentsOption) {
   }
 }
 
+function formatWithCommas(rawValue: string): string {
+  const digitsOnly = rawValue.replace(/[^\d]/g, '')
+  if (!digitsOnly) return ''
+  return Number(digitsOnly).toLocaleString('en-US')
+}
+
+function parseRawDigits(formattedValue: string): string {
+  return formattedValue.replace(/[^\d]/g, '')
+}
+
 export default function DailyCutForm({
   clients = [],
   client,
@@ -185,22 +230,35 @@ export default function DailyCutForm({
   )
 
   const [selectedInstallmentId, setSelectedInstallmentId] = useState<string>('')
+  const [daysCount, setDaysCount] = useState<number>(1)
   const [amountInput, setAmountInput] = useState<string>('')
   const [noteInput, setNoteInput] = useState<string>('')
   const [submitting, setSubmitting] = useState<boolean>(false)
   const [showMapModal, setShowMapModal] = useState<boolean>(false)
+  const [coveredUntilMap, setCoveredUntilMap] = useState<Record<string, string>>({})
+
+  const todayKey = useMemo(() => toLocalDayKey(new Date()), [])
 
   useEffect(() => {
-    const firstActive =
+    const firstDue =
+      installments.find(
+        (inst) =>
+          Number(inst.remainingAmount || 0) > 0 &&
+          inst.status !== 'COMPLETED' &&
+          !getInstallmentCoverageEndKey(inst, todayKey, coveredUntilMap)
+      ) ??
       installments.find(
         (inst) => Number(inst.remainingAmount || 0) > 0 && inst.status !== 'COMPLETED'
       ) ??
       installments[0] ??
       null
 
-    setSelectedInstallmentId(firstActive?.id ?? '')
-    setAmountInput(firstActive ? String(Number(firstActive.dailyAmount || 0)) : '')
-  }, [activeClient?.id, installments])
+    const nextInstId = firstDue?.id ?? ''
+    const daily = Number(firstDue?.dailyAmount || 0)
+    setSelectedInstallmentId(nextInstId)
+    setDaysCount(1)
+    setAmountInput(firstDue ? String(daily) : '')
+  }, [activeClient?.id, installments, todayKey, coveredUntilMap])
 
   const selectedInstallment = useMemo(() => {
     if (installments.length === 0) return null
@@ -209,7 +267,17 @@ export default function DailyCutForm({
     )
   }, [installments, selectedInstallmentId])
 
-  const todayKey = useMemo(() => toLocalDayKey(new Date()), [])
+  const nextDueInstallment = useMemo(() => {
+    return (
+      installments.find(
+        (inst) =>
+          inst.id !== selectedInstallment?.id &&
+          Number(inst.remainingAmount || 0) > 0 &&
+          inst.status !== 'COMPLETED' &&
+          !getInstallmentCoverageEndKey(inst, todayKey, coveredUntilMap)
+      ) ?? null
+    )
+  }, [installments, selectedInstallment?.id, todayKey, coveredUntilMap])
 
   const todayPayment = useMemo(() => {
     if (!selectedInstallment?.dailyPays?.length) return null
@@ -220,21 +288,52 @@ export default function DailyCutForm({
     )
   }, [selectedInstallment, todayKey])
 
-  const hasPaidToday = Boolean(todayPayment)
+  const coveredUntilForSelected = useMemo(
+    () => getInstallmentCoverageEndKey(selectedInstallment, todayKey, coveredUntilMap),
+    [selectedInstallment, todayKey, coveredUntilMap]
+  )
+
+  const isCoveredToday = useMemo(() => {
+    if (todayPayment) return true
+    return Boolean(coveredUntilForSelected && coveredUntilForSelected >= todayKey)
+  }, [todayPayment, coveredUntilForSelected, todayKey])
 
   const remainingBefore = useMemo(
     () => Math.max(0, Number(selectedInstallment?.remainingAmount || 0)),
     [selectedInstallment]
   )
 
+  const dailyAmount = useMemo(
+    () => Math.max(0, Number(selectedInstallment?.dailyAmount || 0)),
+    [selectedInstallment]
+  )
+
+  const estimatedDaysLeft = useMemo(() => {
+    if (dailyAmount <= 0 || remainingBefore <= 0) return null
+    return Math.ceil(remainingBefore / dailyAmount)
+  }, [dailyAmount, remainingBefore])
+
   const parsedAmount = useMemo(() => {
     const raw = Number(amountInput.replace(/,/g, '').trim())
-    return Number.isFinite(raw) && raw > 0 ? raw : 0
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0
   }, [amountInput])
 
+  const safeDaysCount = Math.max(1, Math.floor(daysCount || 1))
+  const todayDueReduction = useMemo(() => {
+    if (parsedAmount <= 0) return 0
+    return safeDaysCount > 1
+      ? Math.round(parsedAmount / safeDaysCount)
+      : parsedAmount
+  }, [parsedAmount, safeDaysCount])
+
   const remainingAfter = useMemo(
-    () => Math.max(0, remainingBefore - parsedAmount),
-    [remainingBefore, parsedAmount]
+    () => Math.max(0, remainingBefore - todayDueReduction),
+    [remainingBefore, todayDueReduction]
+  )
+
+  const coveredThroughKey = useMemo(
+    () => addDaysToDayKey(todayKey, safeDaysCount - 1),
+    [todayKey, safeDaysCount]
   )
 
   const mapInfo = useMemo(
@@ -251,11 +350,18 @@ export default function DailyCutForm({
     const insts = foundClient?.installments ?? []
     const firstInst =
       insts.find(
+        (inst) =>
+          Number(inst.remainingAmount || 0) > 0 &&
+          inst.status !== 'COMPLETED' &&
+          !getInstallmentCoverageEndKey(inst, todayKey, coveredUntilMap)
+      ) ??
+      insts.find(
         (inst) => Number(inst.remainingAmount || 0) > 0 && inst.status !== 'COMPLETED'
       ) ??
       insts[0] ??
       null
     setSelectedInstallmentId(firstInst?.id ?? '')
+    setDaysCount(1)
     setAmountInput(firstInst ? String(Number(firstInst.dailyAmount || 0)) : '')
   }
 
@@ -263,8 +369,22 @@ export default function DailyCutForm({
     setSelectedInstallmentId(nextInstId)
     const foundInst = installments.find((i) => i.id === nextInstId)
     if (foundInst) {
+      setDaysCount(1)
       setAmountInput(String(Number(foundInst.dailyAmount || 0)))
     }
+  }
+
+  const applyDaysCount = (nextDays: number) => {
+    const clamped = Math.min(365, Math.max(1, Math.floor(nextDays || 1)))
+    setDaysCount(clamped)
+    if (dailyAmount > 0) {
+      setAmountInput(String(dailyAmount * clamped))
+    }
+  }
+
+  const handleDaysCountChange = (raw: string) => {
+    const digits = Number(parseRawDigits(raw))
+    applyDaysCount(Number.isFinite(digits) && digits > 0 ? digits : 1)
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -275,9 +395,11 @@ export default function DailyCutForm({
       return
     }
 
-    if (hasPaidToday) {
+    if (isCoveredToday) {
       showAlert(
-        'تم تسجيل دفعة لهذا القسط اليوم بالفعل. يُسمح بدفعة واحدة فقط في اليوم.',
+        coveredUntilForSelected && coveredUntilForSelected >= todayKey
+          ? `هذا القسط مغطى بدفع مقدم حتى ${coveredUntilForSelected}.`
+          : 'تم تسجيل دفعة لهذا القسط اليوم بالفعل. يُسمح بدفعة واحدة فقط في اليوم.',
         false
       )
       return
@@ -289,14 +411,21 @@ export default function DailyCutForm({
     }
 
     const effectiveDeliveryName = resolveCollectorName(deliveryName, phonesContext)
+    const autoNote =
+      safeDaysCount > 1
+        ? `دفع مقدم لـ ${safeDaysCount} أيام (حتى ${coveredThroughKey})`
+        : undefined
+    const combinedNote =
+      [noteInput.trim(), autoNote].filter(Boolean).join(' — ') || undefined
 
     setSubmitting(true)
     try {
       const res = await Record_Daily_Pay({
         installmentId: selectedInstallment.id,
         amountPaid: parsedAmount,
+        advanceDays: safeDaysCount,
         deliveryName: effectiveDeliveryName || undefined,
-        note: noteInput.trim() || undefined,
+        note: combinedNote,
       })
 
       if (!res.ok) {
@@ -304,8 +433,22 @@ export default function DailyCutForm({
         return
       }
 
+      const nextCoveredUntil =
+        (res as { coveredThroughDate?: string }).coveredThroughDate ||
+        coveredThroughKey
+      setCoveredUntilMap((prev) => ({
+        ...prev,
+        [selectedInstallment.id]: nextCoveredUntil,
+      }))
+
       setNoteInput('')
-      showAlert('تم تسجيل الدفعة اليومية بنجاح', true)
+      setDaysCount(1)
+      showAlert(
+        safeDaysCount > 1
+          ? `تم تسجيل الدفعة وتغطية ${safeDaysCount} أيام (حتى ${nextCoveredUntil})`
+          : 'تم تسجيل الدفعة اليومية بنجاح',
+        true
+      )
       onSuccess?.()
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -315,34 +458,31 @@ export default function DailyCutForm({
     }
   }
 
-  function formatWithCommas(rawValue: string): string {
-    const digitsOnly = rawValue.replace(/[^\d]/g, '')
-    if (!digitsOnly) return ''
-    return Number(digitsOnly).toLocaleString('en-US')
-  }
-
-  function parseRawDigits(formattedValue: string): string {
-    return formattedValue.replace(/[^\d]/g, '')
-  }
-
   return (
     <>
       <form
         dir="rtl"
         onSubmit={handleSubmit}
-        className="bg-white p-5 rounded-2xl border shadow-sm space-y-4 text-right"
+        className="bg-gradient-to-b from-slate-50 to-white p-5 rounded-3xl border border-slate-200 shadow-lg space-y-4 text-right"
       >
-        <div className="border-b pb-3">
-          <h2 className="text-lg font-bold text-slate-900">
-            تسجيل دفعة يومية (الخصم اليومي)
-          </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            يُسمح بتسجيل دفعة واحدة فقط لكل قسط خلال اليوم الواحد.
-          </p>
+        <div className="border-b border-slate-200/80 pb-3 flex items-start justify-between gap-2">
+          <div>
+            <h2 className="text-lg font-bold text-slate-900">
+              تسجيل دفعة يومية (الخصم اليومي)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              يمكن تسجيل دفعة ليوم واحد أو لعدة أيام مقدماً لتجاوز زيارة المندوب خلال الأيام المغطاة.
+            </p>
+          </div>
+          {estimatedDaysLeft !== null && (
+            <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-sky-100 text-sky-900 shrink-0">
+              ~{estimatedDaysLeft} يوم متبقي
+            </span>
+          )}
         </div>
 
         {clientList.length === 0 ? (
-          <div className="p-4 rounded-xl bg-slate-50 border text-xs text-slate-500 text-center">
+          <div className="p-4 rounded-2xl bg-slate-50 border text-xs text-slate-500 text-center">
             لا يوجد مشتركين متاحين حالياً.
           </div>
         ) : (
@@ -355,15 +495,33 @@ export default function DailyCutForm({
                 onChange={(e) => handleClientChange(e.target.value)}
                 className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm focus:outline-none focus:ring-2 focus:ring-sky-400"
               >
-                {clientList.map((c) => (
-                  <option
-                    key={c.id}
-                    value={c.id}
-                    className="bg-sky-50 text-black font-bold"
-                  >
-                    {c.clientName} {c.phone ? `(${c.phone})` : ''}
-                  </option>
-                ))}
+                {clientList.map((c) => {
+                  const activeInsts = (c.installments ?? []).filter(
+                    (i) => Number(i.remainingAmount || 0) > 0 && i.status !== 'COMPLETED'
+                  )
+                  const allCovered =
+                    activeInsts.length > 0 &&
+                    activeInsts.every((i) =>
+                      Boolean(getInstallmentCoverageEndKey(i, todayKey, coveredUntilMap))
+                    )
+                  const latestCoverage = activeInsts.reduce((max, i) => {
+                    const k = getInstallmentCoverageEndKey(i, todayKey, coveredUntilMap)
+                    return k > max ? k : max
+                  }, '')
+
+                  return (
+                    <option
+                      key={c.id}
+                      value={c.id}
+                      className="bg-sky-50 text-black font-bold"
+                    >
+                      {c.clientName} {c.phone ? `(${c.phone})` : ''}
+                      {allCovered && latestCoverage
+                        ? ` — [مغطى حتى ${latestCoverage}]`
+                        : ''}
+                    </option>
+                  )
+                })}
               </select>
 
               {activeClient && (
@@ -395,23 +553,36 @@ export default function DailyCutForm({
               )}
             </div>
 
-            {hasPaidToday && todayPayment && (
-              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-bold space-y-1">
-                <p>
-                  تم تسجيل دفعة لهذا القسط اليوم بالفعل بمبلغ{' '}
-                  <span className="text-emerald-800">
-                    {Number(todayPayment.amountPaid || 0).toLocaleString('en-US')}
-                  </span>
-                  .
-                </p>
-                <p className="text-[11px] text-amber-800 font-semibold">
-                  لا يمكن تسجيل دفعة ثانية لنفس القسط في نفس اليوم.
-                </p>
+            {isCoveredToday && (
+              <div
+                role="status"
+                className="p-3.5 rounded-2xl bg-amber-50 border-2 border-amber-300 text-amber-950 text-xs font-bold space-y-2"
+              >
+                <div className="space-y-0.5">
+                  <p>
+                    {coveredUntilForSelected && coveredUntilForSelected > todayKey
+                      ? `هذا القسط مغطى بدفع مقدم حتى ${coveredUntilForSelected}.`
+                      : `تم تسجيل دفعة لهذا القسط اليوم بالفعل بمبلغ ${Number(todayPayment?.amountPaid || 0).toLocaleString('en-US')}.`}
+                  </p>
+                  <p className="text-[11px] text-amber-800 font-semibold">
+                    لا يمكن تسجيل دفعة ثانية خلال الفترة المغطاة.
+                  </p>
+                </div>
+
+                {nextDueInstallment && (
+                  <button
+                    type="button"
+                    onClick={() => handleInstallmentChange(nextDueInstallment.id)}
+                    className="px-3 py-1.5 rounded-lg bg-amber-200/80 hover:bg-amber-300/80 text-amber-950 text-[11px] font-bold transition cursor-pointer"
+                  >
+                    الانتقال إلى القسط المستحق: {nextDueInstallment.stufName}
+                  </button>
+                )}
               </div>
             )}
 
             {installments.length === 0 ? (
-              <div className="p-4 rounded-xl bg-slate-50 border text-xs text-slate-500 text-center">
+              <div className="p-4 rounded-2xl bg-slate-50 border text-xs text-slate-500 text-center">
                 لا توجد أقساط مسجلة لهذا المشترك.
               </div>
             ) : (
@@ -424,21 +595,94 @@ export default function DailyCutForm({
                     onChange={(e) => handleInstallmentChange(e.target.value)}
                     className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm focus:outline-none focus:ring-2 focus:ring-sky-400"
                   >
-                    {installments.map((inst) => (
-                      <option
-                        key={inst.id}
-                        value={inst.id}
-                        className="bg-sky-50 text-black font-bold"
-                      >
-                        {inst.stufName} — المتبقي:{' '}
-                        {Number(inst.remainingAmount || 0).toLocaleString('en-US')}
-                      </option>
-                    ))}
+                    {installments.map((inst) => {
+                      const coveredUntil = getInstallmentCoverageEndKey(
+                        inst,
+                        todayKey,
+                        coveredUntilMap
+                      )
+                      return (
+                        <option
+                          key={inst.id}
+                          value={inst.id}
+                          className="bg-sky-50 text-black font-bold"
+                        >
+                          {inst.stufName} — المتبقي:{' '}
+                          {Number(inst.remainingAmount || 0).toLocaleString('en-US')}
+                          {coveredUntil ? ` — [مغطى حتى ${coveredUntil}]` : ''}
+                        </option>
+                      )
+                    })}
                   </select>
                 </div>
 
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-bold text-slate-600 block">
+                    اختيار سريع لعدد الأيام
+                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {DAY_PRESETS.map((preset) => {
+                      const active = safeDaysCount === preset
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          disabled={isCoveredToday || submitting}
+                          onClick={() => applyDaysCount(preset)}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${active
+                            ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-sky-50'
+                            }`}
+                        >
+                          {preset === 1 ? 'يوم واحد' : `${preset} أيام`}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="collectorDaysInput">عدد الأيام المدفوعة</Label>
+                    <input
+                      id="collectorDaysInput"
+                      type="text"
+                      inputMode="numeric"
+                      dir="ltr"
+                      disabled={isCoveredToday || submitting}
+                      value={String(daysCount)}
+                      onChange={(e) => handleDaysCountChange(e.target.value)}
+                      className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm focus:outline-none focus:ring-2 focus:ring-sky-400 disabled:opacity-60"
+                    />
+                    <p className="text-[11px] text-slate-500">
+                      يغطي حتى: <strong className="text-slate-800">{coveredThroughKey}</strong>
+                    </p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label htmlFor="collectorAmountInput">المبلغ المدفوع</Label>
+                    <input
+                      id="collectorAmountInput"
+                      type="text"
+                      inputMode="numeric"
+                      dir="ltr"
+                      disabled={isCoveredToday || submitting}
+                      value={formatWithCommas(amountInput)}
+                      onChange={(e) => setAmountInput(parseRawDigits(e.target.value))}
+                      placeholder="0"
+                      className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm focus:outline-none focus:ring-2 focus:ring-sky-400 disabled:opacity-60"
+                    />
+                    <p className="text-[11px] text-slate-500">
+                      الخصم المطبّق اليوم:{' '}
+                      <strong className="text-slate-800">
+                        {todayDueReduction.toLocaleString('en-US')}
+                      </strong>
+                    </p>
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-2 gap-2.5">
-                  <div className="p-3 rounded-xl bg-slate-50 border text-center">
+                  <div className="p-3 rounded-2xl bg-slate-50 border text-center">
                     <p className="text-[11px] font-semibold text-slate-500">
                       المتبقي قبل الدفع
                     </p>
@@ -446,9 +690,9 @@ export default function DailyCutForm({
                       {remainingBefore.toLocaleString('en-US')}
                     </p>
                   </div>
-                  <div className="p-3 rounded-xl bg-emerald-50/80 border border-emerald-200 text-center">
+                  <div className="p-3 rounded-2xl bg-emerald-50/80 border border-emerald-200 text-center">
                     <p className="text-[11px] font-semibold text-emerald-800">
-                      المتبقي بعد الدفع
+                      المتبقي بعد خصم اليوم
                     </p>
                     <p className="text-base font-bold text-emerald-800 mt-0.5">
                       {remainingAfter.toLocaleString('en-US')}
@@ -457,26 +701,11 @@ export default function DailyCutForm({
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label htmlFor="collectorAmountInput">المبلغ المدفوع</Label>
-                  <input
-                    id="collectorAmountInput"
-                    type="text"
-                    inputMode="numeric"
-                    dir="ltr"
-                    disabled={hasPaidToday || submitting}
-                    value={formatWithCommas(amountInput)}
-                    onChange={(e) => setAmountInput(parseRawDigits(e.target.value))}
-                    placeholder="0"
-                    className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm focus:outline-none focus:ring-2 focus:ring-sky-400 disabled:opacity-60"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
                   <Label htmlFor="collectorNoteInput">ملاحظة (اختياري)</Label>
                   <input
                     id="collectorNoteInput"
                     type="text"
-                    disabled={hasPaidToday || submitting}
+                    disabled={isCoveredToday || submitting}
                     value={noteInput}
                     onChange={(e) => setNoteInput(e.target.value)}
                     placeholder="أضف ملاحظة إن وجدت..."
@@ -484,17 +713,28 @@ export default function DailyCutForm({
                   />
                 </div>
 
-                <Button
-                  type="submit"
-                  disabled={hasPaidToday || submitting}
-                  className="w-full font-bold cursor-pointer text-white bg-blue-400 hover:bg-blue-500 hover:ease-in-out disabled:cursor-not-allowed"
-                >
-                  {hasPaidToday
-                    ? 'تم الدفع اليوم بالفعل'
-                    : submitting
+                {isCoveredToday ? (
+                  <div
+                    aria-disabled="true"
+                    className="w-full py-2.5 px-4 rounded-xl font-bold text-sm text-center bg-slate-200 text-slate-700 border border-slate-300 select-none cursor-not-allowed"
+                  >
+                    {coveredUntilForSelected && coveredUntilForSelected > todayKey
+                      ? `مغطى حتى ${coveredUntilForSelected}`
+                      : 'تم الدفع اليوم بالفعل'}
+                  </div>
+                ) : (
+                  <Button
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full font-bold cursor-pointer text-white bg-blue-600 hover:bg-blue-700 rounded-xl disabled:bg-slate-300 disabled:text-slate-700 disabled:cursor-not-allowed"
+                  >
+                    {submitting
                       ? 'جاري الحفظ...'
-                      : 'تأكيد استلام الدفعة'}
-                </Button>
+                      : safeDaysCount > 1
+                        ? `تأكيد استلام دفعة (${safeDaysCount} أيام)`
+                        : 'تأكيد استلام الدفعة'}
+                  </Button>
+                )}
               </>
             )}
           </>

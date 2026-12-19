@@ -35,6 +35,8 @@ interface DailyPaysHistoryProps {
   initialPayments?: DailyPayRecord[]
   currentDeliveryName?: string | null
   statusFilter?: 'ALL' | 'RECEIVED' | 'PENDING'
+  onRefresh?: () => Promise<void> | void
+  onSelectClientForCut?: (clientId: string) => void
 }
 
 interface TodayInstallmentTask {
@@ -46,8 +48,11 @@ interface TodayInstallmentTask {
   stufName: string
   dailyAmount: number
   remainingAmount: number
+  estimatedDaysLeft: number | null
   paidToday: number
   isReceived: boolean
+  coveredUntil: string
+  isAdvanceCovered: boolean
   lastNote?: string | null
   lastPaidAt?: string | Date
 }
@@ -90,6 +95,12 @@ function toDateKey(value: string | Date): string {
   return `${year}-${month}-${day}`
 }
 
+function extractDateFromNote(note?: string | null): string {
+  if (!note) return ''
+  const match = note.match(/(\d{4}-\d{2}-\d{2})/)
+  return match ? match[1] : ''
+}
+
 function normalizeText(value: string | null | undefined): string {
   return (value ?? '').trim().toLowerCase()
 }
@@ -99,26 +110,52 @@ export default function DailyPaysHistory({
   initialPayments = [],
   currentDeliveryName = null,
   statusFilter: initialStatusFilter = 'ALL',
+  onRefresh,
+  onSelectClientForCut,
 }: DailyPaysHistoryProps) {
   const { showAlert } = DataPhones()
 
   const [clientList, setClientList] = useState<ClientWithInstallmentsOption[]>(clients)
   const [allPayments, setAllPayments] = useState<DailyPayRecord[]>(initialPayments)
   const [loading, setLoading] = useState<boolean>(
-    clients.length === 0 || initialPayments.length === 0
+    clients.length === 0 && initialPayments.length === 0
   )
 
-  // فلترة على مهام اليوم فقط (بدون اختيار مندوب آخر أو تاريخ آخر)
   const [searchQuery, setSearchQuery] = useState<string>('')
   const [selectedClientId, setSelectedClientId] = useState<string>('ALL')
   const [selectedInstallmentId, setSelectedInstallmentId] = useState<string>('ALL')
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'RECEIVED' | 'PENDING'>(
     initialStatusFilter
   )
+  const [sortBy, setSortBy] = useState<'PRIORITY' | 'NAME'>('PRIORITY')
+  const [compactView, setCompactView] = useState<boolean>(false)
 
   const todayKey = useMemo(() => toDateKey(new Date()), [])
 
+  useEffect(() => {
+    if (clients.length > 0) {
+      setClientList(clients)
+    }
+  }, [clients])
+
+  useEffect(() => {
+    if (initialPayments.length > 0) {
+      setAllPayments(initialPayments)
+      setLoading(false)
+    }
+  }, [initialPayments])
+
   const loadAllData = useCallback(async () => {
+    if (onRefresh) {
+      setLoading(true)
+      try {
+        await onRefresh()
+      } finally {
+        setLoading(false)
+      }
+      return
+    }
+
     const envId = localStorage.getItem('envId')
     if (!envId) {
       showAlert('لم يتم العثور على بيئة العمل', false)
@@ -142,36 +179,28 @@ export default function DailyPaysHistory({
     } finally {
       setLoading(false)
     }
-  }, [showAlert])
+  }, [onRefresh, showAlert])
 
   useEffect(() => {
-    if (clients.length > 0) {
-      setClientList(clients)
-    }
-    if (initialPayments.length > 0) {
-      setAllPayments(initialPayments)
-      setLoading(false)
-    }
-    if (clients.length === 0 || initialPayments.length === 0) {
+    if (clients.length === 0 && initialPayments.length === 0) {
       void loadAllData()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // دفعات اليوم الخاصة بالمندوب الحالي فقط (بدون إظهار دفعات مناديب آخرين)
-  const todayDeliveryPayments = useMemo(() => {
+  const deliveryScopedPayments = useMemo(() => {
     const targetDelivery = normalizeText(currentDeliveryName)
+    if (!targetDelivery) return allPayments
+    return allPayments.filter(
+      (pay) => normalizeText(pay.deliveryName) === targetDelivery
+    )
+  }, [allPayments, currentDeliveryName])
 
-    return allPayments.filter((pay) => {
-      if (toDateKey(pay.createdAt) !== todayKey) return false
-      if (targetDelivery && normalizeText(pay.deliveryName) !== targetDelivery) {
-        return false
-      }
-      return true
-    })
-  }, [allPayments, todayKey, currentDeliveryName])
+  const todayDeliveryPayments = useMemo(
+    () => deliveryScopedPayments.filter((pay) => toDateKey(pay.createdAt) === todayKey),
+    [deliveryScopedPayments, todayKey]
+  )
 
-  // بناء مهام اليوم لكل عميل وقسط: ما تم استلامه وما لم يتم استلامه بعد
   const todayTasks = useMemo<TodayInstallmentTask[]>(() => {
     const paidByInstallment = new Map<
       string,
@@ -189,18 +218,43 @@ export default function DailyPaysHistory({
       })
     }
 
+    const futureCoverageByInstallment = new Map<string, string>()
+    for (const pay of deliveryScopedPayments) {
+      const instId = getPaymentInstallmentId(pay)
+      if (!instId) continue
+      const key = toDateKey(pay.createdAt)
+      const noteDate = extractDateFromNote(pay.note)
+      const candidate = noteDate > key ? noteDate : key
+      if (candidate > todayKey) {
+        const currentMax = futureCoverageByInstallment.get(instId) ?? ''
+        if (candidate > currentMax) {
+          futureCoverageByInstallment.set(instId, candidate)
+        }
+      }
+    }
+
     const tasks: TodayInstallmentTask[] = []
     const seenInstallmentIds = new Set<string>()
 
     for (const client of clientList) {
       for (const inst of client.installments ?? []) {
         const remaining = Number(inst.remainingAmount ?? 0)
+        const dailyAmount = Number(inst.dailyAmount ?? 0)
         const paidInfo = paidByInstallment.get(inst.id)
         const paidToday = paidInfo?.total ?? 0
         const isReceived = paidToday > 0
 
-        // إظهار الأقسام النشطة أو التي تم استلام دفعة لها اليوم
-        if (remaining <= 0 && !isReceived) continue
+        let coveredUntil = futureCoverageByInstallment.get(inst.id) ?? ''
+        for (const pay of inst.dailyPays ?? []) {
+          const key = toDateKey(pay.createdAt)
+          const noteDate = extractDateFromNote(pay.note)
+          const candidate = noteDate > key ? noteDate : key
+          if (candidate > todayKey && candidate > coveredUntil) {
+            coveredUntil = candidate
+          }
+        }
+
+        if (remaining <= 0 && !isReceived && !coveredUntil) continue
 
         seenInstallmentIds.add(inst.id)
         tasks.push({
@@ -210,22 +264,30 @@ export default function DailyPaysHistory({
           clientPhone: client.phone ?? '',
           installmentId: inst.id,
           stufName: inst.stufName,
-          dailyAmount: Number(inst.dailyAmount ?? 0),
+          dailyAmount,
           remainingAmount: remaining,
+          estimatedDaysLeft:
+            dailyAmount > 0 && remaining > 0
+              ? Math.ceil(remaining / dailyAmount)
+              : null,
           paidToday,
           isReceived,
+          coveredUntil,
+          isAdvanceCovered: Boolean(coveredUntil),
           lastNote: paidInfo?.lastNote,
           lastPaidAt: paidInfo?.lastPaidAt,
         })
       }
     }
 
-    // تضمين أي دفعة مسجلة اليوم لم يظهر قسطها في قائمة العملاء
     for (const pay of todayDeliveryPayments) {
       const instId = getPaymentInstallmentId(pay) || pay.id
       if (seenInstallmentIds.has(instId)) continue
       const paidInfo = paidByInstallment.get(instId)
       const paidToday = paidInfo?.total ?? Number(pay.amountPaid) ?? 0
+      const coveredUntil = futureCoverageByInstallment.get(instId) ?? ''
+      const dailyAmount = Number(pay.installment?.dailyAmount ?? 0)
+      const remaining = Number(pay.installment?.remainingAmount ?? 0)
 
       tasks.push({
         taskKey: instId,
@@ -234,17 +296,23 @@ export default function DailyPaysHistory({
         clientPhone: getPaymentClientPhone(pay),
         installmentId: instId,
         stufName: getPaymentStufName(pay) || 'قسط',
-        dailyAmount: Number(pay.installment?.dailyAmount ?? 0),
-        remainingAmount: Number(pay.installment?.remainingAmount ?? 0),
+        dailyAmount,
+        remainingAmount: remaining,
+        estimatedDaysLeft:
+          dailyAmount > 0 && remaining > 0
+            ? Math.ceil(remaining / dailyAmount)
+            : null,
         paidToday,
         isReceived: paidToday > 0,
+        coveredUntil,
+        isAdvanceCovered: Boolean(coveredUntil),
         lastNote: paidInfo?.lastNote ?? pay.note,
         lastPaidAt: paidInfo?.lastPaidAt ?? pay.createdAt,
       })
     }
 
     return tasks
-  }, [clientList, todayDeliveryPayments])
+  }, [clientList, deliveryScopedPayments, todayDeliveryPayments, todayKey])
 
   const currentClient = useMemo(
     () => clientList.find((c) => c.id === selectedClientId) ?? null,
@@ -270,7 +338,7 @@ export default function DailyPaysHistory({
   const filteredTasks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
 
-    return todayTasks.filter((task) => {
+    const list = todayTasks.filter((task) => {
       if (selectedClientId !== 'ALL' && task.clientId !== selectedClientId) {
         return false
       }
@@ -295,6 +363,7 @@ export default function DailyPaysHistory({
           task.clientName.toLowerCase().includes(q) ||
           task.clientPhone.toLowerCase().includes(q) ||
           task.stufName.toLowerCase().includes(q) ||
+          task.coveredUntil.toLowerCase().includes(q) ||
           String(task.paidToday).includes(q) ||
           String(task.dailyAmount).includes(q)
 
@@ -303,7 +372,15 @@ export default function DailyPaysHistory({
 
       return true
     })
-  }, [todayTasks, searchQuery, selectedClientId, selectedInstallmentId, statusFilter])
+
+    if (sortBy === 'NAME') {
+      return [...list].sort((a, b) => a.clientName.localeCompare(b.clientName, 'ar'))
+    }
+
+    const rank = (t: TodayInstallmentTask) =>
+      !t.isReceived && !t.isAdvanceCovered ? 0 : t.isReceived ? 1 : 2
+    return [...list].sort((a, b) => rank(a) - rank(b))
+  }, [todayTasks, searchQuery, selectedClientId, selectedInstallmentId, statusFilter, sortBy])
 
   const receivedCount = useMemo(
     () => todayTasks.filter((t) => t.isReceived).length,
@@ -315,10 +392,34 @@ export default function DailyPaysHistory({
     [todayTasks]
   )
 
+  const advanceCoveredCount = useMemo(
+    () => todayTasks.filter((t) => t.isAdvanceCovered).length,
+    [todayTasks]
+  )
+
   const totalCollectedToday = useMemo(
     () => filteredTasks.reduce((sum, item) => sum + item.paidToday, 0),
     [filteredTasks]
   )
+
+  const totalExpectedToday = useMemo(
+    () =>
+      filteredTasks.reduce(
+        (sum, item) => sum + (item.isAdvanceCovered ? 0 : item.dailyAmount),
+        0
+      ),
+    [filteredTasks]
+  )
+
+  const remainingRouteCash = useMemo(
+    () => Math.max(0, totalExpectedToday - totalCollectedToday),
+    [totalExpectedToday, totalCollectedToday]
+  )
+
+  const collectionPercent = useMemo(() => {
+    if (totalExpectedToday <= 0) return totalCollectedToday > 0 ? 100 : 0
+    return Math.min(100, Math.round((totalCollectedToday / totalExpectedToday) * 100))
+  }, [totalCollectedToday, totalExpectedToday])
 
   const resetFilters = () => {
     setSearchQuery('')
@@ -336,23 +437,34 @@ export default function DailyPaysHistory({
   return (
     <div
       dir="rtl"
-      className="lg:w-[540px] w-full mx-auto mt-8 p-6 bg-white shadow-md rounded-2xl text-right space-y-4"
+      className="lg:w-[540px] w-full mx-auto mt-6 p-6 bg-gradient-to-b from-slate-50 to-white border border-slate-200 shadow-lg rounded-3xl text-right space-y-4"
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200/80 pb-3">
         <div>
-          <h2 className="text-xl font-semibold">مهام اليوم والدفعات المستلمة</h2>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-xl font-bold text-slate-900">
+              مهام اليوم والدفعات المستلمة
+            </h2>
+            {advanceCoveredCount > 0 && (
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200">
+                {advanceCoveredCount.toLocaleString('en-US')} مغطى مسبقاً
+              </span>
+            )}
+          </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            يعرض مهام اليوم فقط: المشترك، القسط المستلم، والقسط غير المستلم.
+            يعرض مهام اليوم ({todayKey}) مع حالة التغطية المسبقة للأيام القادمة.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 flex-wrap">
+
+
           {hasActiveFilters && (
             <Button
               type="button"
               variant="outline"
               onClick={resetFilters}
-              className="text-xs cursor-pointer  hover:bg-yellow-200 hover:ease-in-out bg-yellow-50 border font-medium border-slate-200 shadow-md"
+              className="text-xs cursor-pointer hover:bg-yellow-200 bg-yellow-50 border-slate-200 rounded-xl"
             >
               مسح الفلاتر
             </Button>
@@ -362,20 +474,20 @@ export default function DailyPaysHistory({
             variant="outline"
             onClick={() => void loadAllData()}
             disabled={loading}
-            className="text-xs cursor-pointer hover:bg-yellow-200 hover:ease-in-out bg-yellow-50 border font-medium border-slate-200 shadow-md"
+            className="text-xs cursor-pointer hover:bg-yellow-200 bg-yellow-50 border-slate-200 rounded-xl"
           >
             {loading ? 'جاري التحديث...' : 'تحديث'}
           </Button>
         </div>
       </div>
 
-      {/* حالة المهام: الكل / المستلم / غير المستلم */}
-      <div className="grid grid-cols-3 gap-1.5 bg-slate-50 border font-medium border-blue-200 shadow-md p-1 rounded-xl text-xs ">
+      {/* حالة المهام */}
+      <div className="grid grid-cols-3 gap-1.5 bg-slate-100/90 border border-slate-200 p-1 rounded-2xl text-xs font-bold">
         <button
           type="button"
           onClick={() => setStatusFilter('ALL')}
-          className={`py-1.5 px-2 rounded-lg transition cursor-pointer ${statusFilter === 'ALL'
-            ? 'bg-blue-600 text-white'
+          className={`py-2 px-2 rounded-xl transition cursor-pointer ${statusFilter === 'ALL'
+            ? 'bg-blue-600 text-white shadow-sm'
             : 'text-slate-700 hover:bg-white'
             }`}
         >
@@ -384,8 +496,8 @@ export default function DailyPaysHistory({
         <button
           type="button"
           onClick={() => setStatusFilter('RECEIVED')}
-          className={`py-1.5 px-2 rounded-lg transition cursor-pointer ${statusFilter === 'RECEIVED'
-            ? 'bg-emerald-600 text-white'
+          className={`py-2 px-2 rounded-xl transition cursor-pointer ${statusFilter === 'RECEIVED'
+            ? 'bg-emerald-600 text-white shadow-sm'
             : 'text-slate-700 hover:bg-white'
             }`}
         >
@@ -394,8 +506,8 @@ export default function DailyPaysHistory({
         <button
           type="button"
           onClick={() => setStatusFilter('PENDING')}
-          className={`py-1.5 px-2 rounded-lg transition cursor-pointer ${statusFilter === 'PENDING'
-            ? 'bg-amber-600 text-white'
+          className={`py-2 px-2 rounded-xl transition cursor-pointer ${statusFilter === 'PENDING'
+            ? 'bg-amber-600 text-white shadow-sm'
             : 'text-slate-700 hover:bg-white'
             }`}
         >
@@ -405,18 +517,18 @@ export default function DailyPaysHistory({
 
       {/* بحث سريع */}
       <div className="space-y-1">
-        <Label htmlFor="historySearch">بحث سريع (عميل، هاتف، مادة، مبلغ)</Label>
+        <Label htmlFor="historySearch">بحث سريع (عميل، هاتف، مادة، تاريخ تغطية)</Label>
         <input
           id="historySearch"
           type="text"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           placeholder="اكتب للبحث في مهام اليوم..."
-          className="w-full p-2 bg-slate-50 border font-medium border-blue-200 shadow-md rounded text-sm"
+          className="w-full p-2.5 bg-white border border-sky-200 focus:border-blue-500 focus:outline-none rounded-xl text-sm font-medium"
         />
       </div>
 
-      {/* فلاتر المشترك والقسط فقط */}
+      {/* فلاتر المشترك والقسط */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div className="space-y-1">
           <Label htmlFor="historyClientSelect">المشترك</Label>
@@ -427,13 +539,11 @@ export default function DailyPaysHistory({
               setSelectedClientId(e.target.value)
               setSelectedInstallmentId('ALL')
             }}
-            className="w-full p-2  bg-slate-50 border font-medium border-blue-200 shadow-md rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
+            className="w-full p-2.5 bg-white border border-sky-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm font-medium"
           >
-            <option value="ALL" className="bg-slate-50 border font-medium border-blue-200 shadow-md">
-              جميع العملاء
-            </option>
+            <option value="ALL">جميع العملاء</option>
             {clientList.map((c) => (
-              <option key={c.id} value={c.id} className="bg-slate-50 border font-medium border-blue-200 shadow-md">
+              <option key={c.id} value={c.id}>
                 {c.clientName} {c.phone ? `(${c.phone})` : ''}
               </option>
             ))}
@@ -446,13 +556,11 @@ export default function DailyPaysHistory({
             id="historyInstallmentSelect"
             value={selectedInstallmentId}
             onChange={(e) => setSelectedInstallmentId(e.target.value)}
-            className="w-full p-2 bg-slate-50 border font-medium border-blue-200 shadow-md rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
+            className="w-full p-2.5 bg-white border border-sky-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm font-medium"
           >
-            <option value="ALL" className="bg-slate-50 border font-medium border-blue-200 shadow-md">
-              جميع الأقساط
-            </option>
+            <option value="ALL">جميع الأقساط</option>
             {availableInstallments.map((inst) => (
-              <option key={inst.id} value={inst.id} className="bg-slate-50 border font-medium border-blue-200 shadow-md">
+              <option key={inst.id} value={inst.id}>
                 {inst.label}
               </option>
             ))}
@@ -460,79 +568,144 @@ export default function DailyPaysHistory({
         </div>
       </div>
 
-      {/* ملخص مهام اليوم */}
-      <div className="p-3 bg-slate-50 border font-medium border-blue-200 shadow-md rounded-2xl text-sm flex items-center justify-between">
-        <span>
-          المهام الظاهرة: <strong className='text-blue-500'>{filteredTasks.length.toLocaleString('en-US')}</strong>
-        </span>
-        <span>
-          المستلم اليوم:{' '}
-          <strong className="text-emerald-700">
-            {totalCollectedToday.toLocaleString('en-US')}
-          </strong>
-        </span>
+      {/* ملخص الجولة + نسبة التحصيل */}
+      <div className="p-3.5 bg-blue-50/60 border border-blue-200/80 rounded-2xl text-xs space-y-2.5">
+        <div className="grid grid-cols-3 gap-2 text-center">
+          <div className="bg-white/90 rounded-xl p-2 border border-blue-100">
+            <span className="text-slate-500 block">المطلوب اليوم</span>
+            <strong className="text-slate-900 text-sm">
+              {totalExpectedToday.toLocaleString('en-US')}
+            </strong>
+          </div>
+          <div className="bg-white/90 rounded-xl p-2 border border-emerald-100">
+            <span className="text-slate-500 block">المحصّل</span>
+            <strong className="text-emerald-700 text-sm">
+              {totalCollectedToday.toLocaleString('en-US')}
+            </strong>
+          </div>
+          <div className="bg-white/90 rounded-xl p-2 border border-amber-100">
+            <span className="text-slate-500 block">متبقي الجولة</span>
+            <strong className="text-amber-700 text-sm">
+              {remainingRouteCash.toLocaleString('en-US')}
+            </strong>
+          </div>
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-[11px] text-slate-600">
+            <span>
+              نسبة التحصيل ({filteredTasks.length.toLocaleString('en-US')} مهمة)
+            </span>
+            <strong className="text-slate-800">{collectionPercent}%</strong>
+          </div>
+          <div className="w-full h-2 rounded-full bg-white/90 border border-blue-200/70 overflow-hidden">
+            <div
+              className="h-full bg-emerald-500 transition-all duration-300"
+              style={{ width: `${collectionPercent}%` }}
+            />
+          </div>
+        </div>
       </div>
 
       {loading ? (
-        <p className="text-sm text-slate-500 py-4 text-center">جاري تحميل مهام اليوم...</p>
+        <p className="text-sm text-slate-500 py-6 text-center">
+          جاري تحميل مهام اليوم...
+        </p>
       ) : filteredTasks.length === 0 ? (
-        <p className="text-sm text-slate-500 py-4 text-center">
+        <p className="text-sm text-slate-500 py-6 text-center">
           لا توجد مهام مطابقة لليوم حالياً.
         </p>
       ) : (
-        <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-0.5">
-          {filteredTasks.map((task) => (
-            <div
-              key={task.taskKey}
-              className={`p-3.5 rounded-xl border space-y-1.5 ${task.isReceived
-                ? 'border-emerald-200 bg-emerald-50/40'
-                : 'border-slate-200 bg-slate-50/70'
-                }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <span className="font-semibold text-sm text-slate-900">
-                    {task.clientName}
-                  </span>
-                  <span className="text-xs text-slate-600 mr-1.5">
-                    — {task.stufName}
-                  </span>
+        <div className="space-y-2.5 max-h-[430px] overflow-y-auto pr-0.5">
+          {filteredTasks.map((task) => {
+            const cardStyle = task.isAdvanceCovered
+              ? 'border-indigo-200 bg-indigo-50/50'
+              : task.isReceived
+                ? 'border-emerald-200 bg-emerald-50/50'
+                : 'border-slate-200 bg-white'
+
+            const canQuickPay =
+              !task.isReceived && !task.isAdvanceCovered && Boolean(onSelectClientForCut)
+
+            return (
+              <div
+                key={task.taskKey}
+                className={`${compactView ? 'p-2.5 space-y-1' : 'p-3.5 space-y-2'} rounded-2xl border transition ${cardStyle}`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="font-bold text-sm text-slate-900">
+                      {task.clientName}
+                    </span>
+                    <span className="text-xs text-slate-600 mr-1.5">
+                      — {task.stufName}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                    {task.isAdvanceCovered && (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-indigo-100 text-indigo-800">
+                        مغطى حتى {task.coveredUntil}
+                      </span>
+                    )}
+                    {task.isReceived ? (
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
+                        مستلم ({task.paidToday.toLocaleString('en-US')})
+                      </span>
+                    ) : (
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
+                        غير مستلم
+                      </span>
+                    )}
+                  </div>
                 </div>
 
-                {task.isReceived ? (
-                  <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
-                    مستلم ({task.paidToday.toLocaleString('en-US')})
-                  </span>
-                ) : (
-                  <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
-                    غير مستلم
-                  </span>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                <span>
-                  القسط اليومي: <strong>{task.dailyAmount.toLocaleString('en-US')}</strong>
-                  {' • '}
-                  المتبقي: <strong>{task.remainingAmount.toLocaleString('en-US')}</strong>
-                </span>
-
-                {task.isReceived && task.lastPaidAt ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                   <span>
-                    وقت الاستلام: <strong>{formatArabicTime(task.lastPaidAt)}</strong>
+                    اليومي: <strong>{task.dailyAmount.toLocaleString('en-US')}</strong>
+                    {' • '}
+                    المتبقي:{' '}
+                    <strong>{task.remainingAmount.toLocaleString('en-US')}</strong>
+                    {task.estimatedDaysLeft !== null && (
+                      <span className="text-slate-400">
+                        {' '}
+                        (~{task.estimatedDaysLeft} يوم)
+                      </span>
+                    )}
                   </span>
-                ) : (
-                  <span className="text-amber-700 font-medium">بانتظار الاستلام</span>
+
+                  {canQuickPay ? (
+                    <button
+                      type="button"
+                      onClick={() => onSelectClientForCut?.(task.clientId)}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-blue-600 hover:bg-blue-700 text-white transition cursor-pointer"
+                    >
+                      تسجيل دفعة
+                    </button>
+                  ) : task.isReceived && task.lastPaidAt ? (
+                    <span>
+                      وقت الاستلام:{' '}
+                      <strong>{formatArabicTime(task.lastPaidAt)}</strong>
+                    </span>
+                  ) : task.isAdvanceCovered ? (
+                    <span className="text-indigo-700 font-semibold">
+                      تجاوز اليوم
+                    </span>
+                  ) : (
+                    <span className="text-amber-700 font-semibold">
+                      بانتظار الاستلام
+                    </span>
+                  )}
+                </div>
+
+                {!compactView && task.lastNote && (
+                  <p className="text-xs text-slate-500 pt-1 border-t border-slate-200/80">
+                    ملاحظة: {task.lastNote}
+                  </p>
                 )}
               </div>
-
-              {task.lastNote && (
-                <p className="text-xs text-slate-500 pt-1 border-t border-slate-200">
-                  ملاحظة: {task.lastNote}
-                </p>
-              )}
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </div>

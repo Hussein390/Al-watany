@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Get_Environment_Overview } from '@/backend/delivery'
 import { DataPhones } from '../components/DataProvider'
 import { Label } from '@/components/ui/label'
@@ -60,6 +60,14 @@ export interface BoardOverviewResponse {
   clients?: BoardClientItem[]
 }
 
+export interface MarkDayPaidPayload {
+  clientId: string
+  installmentId: string
+  dayKey: string
+  amountPaid: number
+  note?: string
+}
+
 export type DailyMonthlyReportMode = 'ALL_PREVIOUS_MONTHS' | 'SINGLE_CLIENT'
 
 export interface DailyReceivedBoardProps {
@@ -71,6 +79,9 @@ export interface DailyReceivedBoardProps {
   initialClientId?: string
   onClose?: () => void
   fetcher?: (environmentId: string) => Promise<BoardOverviewResponse>
+  onMarkDayPaid?: (
+    payload: MarkDayPaidPayload
+  ) => Promise<{ ok: boolean; error?: string; payment?: ReceivedPaymentItem }>
 }
 
 function formatWithCommas(rawValue: string): string {
@@ -124,7 +135,25 @@ function getPaymentInstallmentId(pay: ReceivedPaymentItem): string | undefined {
   return pay.installment?.id ?? pay.installmentId
 }
 
-function extractPaymentsFromClients(sourceClients: BoardClientItem[]): ReceivedPaymentItem[] {
+function getInstallmentStartDayKey(
+  createdAt: string | Date | null | undefined,
+  todayKey: string
+): string {
+  const parsed = parseSafeDate(createdAt)
+  if (!parsed) return todayKey
+  const startDay = new Date(
+    parsed.getFullYear(),
+    parsed.getMonth(),
+    parsed.getDate()
+  )
+  const key = toDayKey(startDay)
+  if (!key) return todayKey
+  return key > todayKey ? todayKey : key
+}
+
+function extractPaymentsFromClients(
+  sourceClients: BoardClientItem[]
+): ReceivedPaymentItem[] {
   const list: ReceivedPaymentItem[] = []
   for (const client of sourceClients) {
     for (const inst of client.installments ?? []) {
@@ -157,6 +186,7 @@ export default function DailyReceivedBoard({
   initialClientId,
   onClose,
   fetcher = Get_Environment_Overview,
+  onMarkDayPaid,
 }: DailyReceivedBoardProps) {
   const { showAlert } = DataPhones()
 
@@ -206,6 +236,10 @@ export default function DailyReceivedBoard({
   const [editAmountInput, setEditAmountInput] = useState<string>('')
   const [busyPayId, setBusyPayId] = useState<string | null>(null)
 
+  // Backfill / mark unpaid day as paid state
+  const [backfillRowKey, setBackfillRowKey] = useState<string | null>(null)
+  const [backfillAmountInput, setBackfillAmountInput] = useState<string>('')
+
   const loadOverview = useCallback(async () => {
     const envId = environmentId?.trim() || localStorage.getItem('envId') || ''
     if (!envId) {
@@ -231,7 +265,7 @@ export default function DailyReceivedBoard({
     }
   }, [environmentId, fetcher, showAlert])
 
-  const didInitialFetchRef = React.useRef(false)
+  const didInitialFetchRef = useRef(false)
 
   useEffect(() => {
     if (didInitialFetchRef.current) return
@@ -246,6 +280,31 @@ export default function DailyReceivedBoard({
 
     void loadOverview()
   }, [seededPayments, seededClients, loadOverview])
+
+  const installmentStartMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const client of clients) {
+      for (const inst of client.installments ?? []) {
+        map.set(
+          inst.id,
+          getInstallmentStartDayKey(
+            inst.createdAt ?? client.createdAt,
+            todayKey
+          )
+        )
+      }
+    }
+    return map
+  }, [clients, todayKey])
+
+  const activeMonthDaysKeys = useMemo(() => {
+    const startKeys = Array.from(installmentStartMap.values()).filter(
+      (k) => k <= todayKey
+    )
+    if (startKeys.length === 0) return []
+    const earliestKey = startKeys.reduce((min, k) => (k < min ? k : min))
+    return currentMonthDaysKeys.filter((k) => k >= earliestKey)
+  }, [currentMonthDaysKeys, installmentStartMap, todayKey])
 
   const currentMonthSet = useMemo(
     () => new Set(currentMonthDaysKeys),
@@ -269,9 +328,12 @@ export default function DailyReceivedBoard({
   }, [paymentsInCurrentMonth])
 
   const dayStatusList = useMemo(() => {
-    return currentMonthDaysKeys.map((key) => {
+    return activeMonthDaysKeys.map((key) => {
       const dayPays = paymentsByDay.get(key) ?? []
-      const total = dayPays.reduce((s, item) => s + (Number(item.amountPaid) || 0), 0)
+      const total = dayPays.reduce(
+        (s, item) => s + (Number(item.amountPaid) || 0),
+        0
+      )
       return {
         dayKey: key,
         label: formatDayLabel(key),
@@ -280,7 +342,7 @@ export default function DailyReceivedBoard({
         total,
       }
     })
-  }, [currentMonthDaysKeys, paymentsByDay])
+  }, [activeMonthDaysKeys, paymentsByDay])
 
   const paidDaysCountMonth = useMemo(
     () => dayStatusList.filter((d) => d.hasPayments).length,
@@ -327,6 +389,7 @@ export default function DailyReceivedBoard({
     const rows: {
       key: string
       clientId: string
+      installmentId: string
       clientName: string
       phone?: string | null
       stufName: string
@@ -336,6 +399,11 @@ export default function DailyReceivedBoard({
 
     for (const client of clients) {
       const activeInstallments = (client.installments ?? []).filter((inst) => {
+        const startKey =
+          installmentStartMap.get(inst.id) ??
+          getInstallmentStartDayKey(inst.createdAt ?? client.createdAt, todayKey)
+        if (selectedDate < startKey) return false
+
         const totalContract =
           Number(inst.principalAmount || 0) + Number(inst.profitAmount || 0)
         const rem =
@@ -365,6 +433,7 @@ export default function DailyReceivedBoard({
         rows.push({
           key: `${client.id}_${inst.id}`,
           clientId: client.id,
+          installmentId: inst.id,
           clientName: client.clientName,
           phone: client.phone,
           stufName: inst.stufName,
@@ -375,7 +444,14 @@ export default function DailyReceivedBoard({
     }
 
     return rows
-  }, [clients, rawSelectedDayPayments, searchQuery])
+  }, [
+    clients,
+    rawSelectedDayPayments,
+    searchQuery,
+    installmentStartMap,
+    selectedDate,
+    todayKey,
+  ])
 
   const selectedDayTotal = useMemo(() => {
     return selectedDayPayments.reduce(
@@ -395,6 +471,8 @@ export default function DailyReceivedBoard({
       return
     }
     setSelectedDate(val)
+    setBackfillRowKey(null)
+    setBackfillAmountInput('')
   }
 
   const startEditingPay = (pay: ReceivedPaymentItem) => {
@@ -446,7 +524,10 @@ export default function DailyReceivedBoard({
             return {
               ...inst,
               currentAmount: Math.max(0, Number(inst.currentAmount || 0) + diff),
-              remainingAmount: Math.max(0, Number(inst.remainingAmount || 0) - diff),
+              remainingAmount: Math.max(
+                0,
+                Number(inst.remainingAmount || 0) - diff
+              ),
             }
           }),
         }))
@@ -548,6 +629,141 @@ export default function DailyReceivedBoard({
     }
   }
 
+  const handleMarkUnpaidDayAsPaid = async (row: {
+    key: string
+    clientId: string
+    installmentId: string
+    clientName: string
+    phone?: string | null
+    stufName: string
+    dailyAmount: number
+    remainingAmount: number
+  }) => {
+    const amountPaid = Number(parseRawDigits(backfillAmountInput))
+    if (!Number.isFinite(amountPaid) || amountPaid <= 0) {
+      showAlert('يرجى إدخال مبلغ صحيح أكبر من صفر', false)
+      return
+    }
+
+    const [y, m, d] = selectedDate.split('-').map(Number)
+    const targetDateIso = new Date(
+      y || new Date().getFullYear(),
+      (m || 1) - 1,
+      d || 1,
+      12,
+      0,
+      0
+    ).toISOString()
+
+    const tempId = `backfill_${row.installmentId}_${selectedDate}_${Date.now()}`
+    const optimisticPay: ReceivedPaymentItem = {
+      id: tempId,
+      amountPaid,
+      note: `تسوية يوم ${selectedDate}`,
+      createdAt: targetDateIso,
+      installmentId: row.installmentId,
+      installment: {
+        id: row.installmentId,
+        stufName: row.stufName,
+        remainingAmount: Math.max(0, row.remainingAmount - amountPaid),
+        client: {
+          id: row.clientId,
+          clientName: row.clientName,
+          phone: row.phone,
+        },
+      },
+    }
+
+    const previousPayments = payments
+    const previousClients = clients
+
+    setPayments((prev) => [optimisticPay, ...prev])
+    setClients((prev) =>
+      prev.map((c) =>
+        c.id !== row.clientId
+          ? c
+          : {
+            ...c,
+            installments: (c.installments ?? []).map((inst) =>
+              inst.id !== row.installmentId
+                ? inst
+                : {
+                  ...inst,
+                  currentAmount: Number(inst.currentAmount || 0) + amountPaid,
+                  remainingAmount: Math.max(
+                    0,
+                    Number(inst.remainingAmount || 0) - amountPaid
+                  ),
+                }
+            ),
+          }
+      )
+    )
+
+    setBusyPayId(row.installmentId)
+
+    try {
+      if (onMarkDayPaid) {
+        const result = await onMarkDayPaid({
+          clientId: row.clientId,
+          installmentId: row.installmentId,
+          dayKey: selectedDate,
+          amountPaid,
+          note: optimisticPay.note ?? undefined,
+        })
+        if (!result.ok) {
+          setPayments(previousPayments)
+          setClients(previousClients)
+          showAlert(result.error || 'فشل تسجيل الدفعة لليوم المحدد', false)
+          return
+        }
+        if (result.payment) {
+          setPayments((prev) =>
+            prev.map((p) => (p.id === tempId ? result.payment! : p))
+          )
+        }
+      } else {
+        // Uses /api/payments/update with dayKey & createdAt so your update endpoint can handle backfill
+        const res = await fetch('/api/payments/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            clientId: row.clientId,
+            installmentId: row.installmentId,
+            dayKey: selectedDate,
+            createdAt: targetDateIso,
+            newAmountPaid: amountPaid,
+            amountPaid,
+            note: optimisticPay.note,
+          }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || data?.ok === false) {
+          setPayments(previousPayments)
+          setClients(previousClients)
+          showAlert(data?.error || 'فشل تسجيل الدفعة لليوم المحدد', false)
+          return
+        }
+        if (data?.payment?.id) {
+          setPayments((prev) =>
+            prev.map((p) => (p.id === tempId ? data.payment : p))
+          )
+        }
+      }
+
+      setBackfillRowKey(null)
+      setBackfillAmountInput('')
+      showAlert(`تم تسجيل الدفعة ليوم ${formatDayLabel(selectedDate)}`, true)
+    } catch (err) {
+      setPayments(previousPayments)
+      setClients(previousClients)
+      const msg = err instanceof Error ? err.message : String(err)
+      showAlert('خطأ أثناء تسجيل الدفعة -- ' + msg, false)
+    } finally {
+      setBusyPayId(null)
+    }
+  }
+
   return (
     <div dir="rtl" className="max-w-5xl w-full mx-auto px-4 py-6 text-right space-y-6">
       {/* Header */}
@@ -557,7 +773,7 @@ export default function DailyReceivedBoard({
             الدفعات المستلمة اليومية (الشهر الحالي فقط)
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            يعرض من دفع ومن لم يدفع في اليوم المحدد مع تعديل أو حذف فوري للدفعات.
+            يعرض من دفع ومن لم يدفع في اليوم المحدد (من تاريخ بدء القسط) مع تعديل أو حذف أو تسوية فورية.
           </p>
         </div>
 
@@ -752,7 +968,9 @@ export default function DailyReceivedBoard({
                         inputMode="numeric"
                         dir="ltr"
                         value={formatWithCommas(editAmountInput)}
-                        onChange={(e) => setEditAmountInput(parseRawDigits(e.target.value))}
+                        onChange={(e) =>
+                          setEditAmountInput(parseRawDigits(e.target.value))
+                        }
                         className="w-36 p-1.5 border border-sky-300 rounded-lg bg-sky-50 text-black font-bold text-sm"
                       />
                       <Button
@@ -828,38 +1046,105 @@ export default function DailyReceivedBoard({
           </div>
         ) : (
           <div className="space-y-2 max-h-80 overflow-y-auto pr-0.5">
-            {unpaidClientsOnSelectedDate.map((row) => (
-              <div
-                key={row.key}
-                className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs"
-              >
-                <div className="space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-bold text-sm text-slate-900">
-                      {row.clientName}
-                    </span>
-                    {row.phone && (
-                      <span className="text-slate-600" dir="ltr">
-                        ({row.phone})
-                      </span>
-                    )}
-                    <span className="font-bold px-2 py-0.5 rounded-full bg-white border border-rose-200 text-rose-800">
-                      {row.stufName}
-                    </span>
-                  </div>
-                  <p className="text-slate-600">
-                    القسط اليومي: <strong>{row.dailyAmount.toLocaleString('en-US')}</strong> · المتبقي:{' '}
-                    <strong className="text-rose-800">
-                      {row.remainingAmount.toLocaleString('en-US')}
-                    </strong>
-                  </p>
-                </div>
+            {unpaidClientsOnSelectedDate.map((row) => {
+              const isBackfilling = backfillRowKey === row.key
+              const isBusy = busyPayId === row.installmentId
 
-                <span className="font-bold text-rose-800 bg-white px-2.5 py-1 rounded-lg border border-rose-200">
-                  لم يدفع
-                </span>
-              </div>
-            ))}
+              return (
+                <div
+                  key={row.key}
+                  className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 space-y-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm text-slate-900">
+                          {row.clientName}
+                        </span>
+                        {row.phone && (
+                          <span className="text-slate-600" dir="ltr">
+                            ({row.phone})
+                          </span>
+                        )}
+                        <span className="font-bold px-2 py-0.5 rounded-full bg-white border border-rose-200 text-rose-800">
+                          {row.stufName}
+                        </span>
+                      </div>
+                      <p className="text-slate-600">
+                        القسط اليومي: <strong>{row.dailyAmount.toLocaleString('en-US')}</strong> · المتبقي:{' '}
+                        <strong className="text-rose-800">
+                          {row.remainingAmount.toLocaleString('en-US')}
+                        </strong>
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={isBusy}
+                        onClick={() => {
+                          if (isBackfilling) {
+                            setBackfillRowKey(null)
+                            setBackfillAmountInput('')
+                          } else {
+                            setBackfillRowKey(row.key)
+                            setBackfillAmountInput(
+                              row.dailyAmount > 0 ? String(row.dailyAmount) : ''
+                            )
+                          }
+                        }}
+                        className="h-7 px-2.5 text-xs font-bold bg-white hover:bg-emerald-50 text-emerald-800 border-emerald-200 cursor-pointer"
+                      >
+                        تسجيل كمدفوع
+                      </Button>
+                      <span className="font-bold text-rose-800 bg-white px-2.5 py-1 rounded-lg border border-rose-200">
+                        لم يدفع
+                      </span>
+                    </div>
+                  </div>
+
+                  {isBackfilling && (
+                    <div className="pt-2 border-t border-rose-200 flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        dir="ltr"
+                        placeholder="المبلغ"
+                        value={formatWithCommas(backfillAmountInput)}
+                        onChange={(e) =>
+                          setBackfillAmountInput(parseRawDigits(e.target.value))
+                        }
+                        className="w-36 p-1.5 border border-emerald-300 rounded-lg bg-white text-black font-bold text-sm"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={isBusy}
+                        onClick={() => void handleMarkUnpaidDayAsPaid(row)}
+                        className="h-8 px-3 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
+                      >
+                        {isBusy ? 'جاري الحفظ...' : 'تأكيد الدفع لليوم'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setBackfillRowKey(null)
+                          setBackfillAmountInput('')
+                        }}
+                        className="h-8 px-3 text-xs font-bold bg-white cursor-pointer"
+                      >
+                        إلغاء
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
           </div>
         )}
       </div>
@@ -890,7 +1175,11 @@ export default function DailyReceivedBoard({
               <button
                 key={d.dayKey}
                 type="button"
-                onClick={() => setSelectedDate(d.dayKey)}
+                onClick={() => {
+                  setSelectedDate(d.dayKey)
+                  setBackfillRowKey(null)
+                  setBackfillAmountInput('')
+                }}
                 className={`p-2.5 rounded-xl border text-right transition cursor-pointer space-y-1 ${isSelected ? 'ring-2 ring-blue-600 border-blue-600 ' : ''
                   }${d.hasPayments
                     ? 'bg-emerald-50 border-emerald-200 hover:bg-emerald-100/80 text-emerald-950'

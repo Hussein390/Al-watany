@@ -148,6 +148,8 @@ export async function DELETE_ENVIRONMENT_BY_ID({ id, password }: { id: string, p
 }
 
 
+
+
 export async function Get_Environment_Overview(environmentIdRaw: string) {
   try {
     const authCheck = await getAuthorizedUserAndEnv(environmentIdRaw)
@@ -186,7 +188,6 @@ export async function Get_Environment_Overview(environmentIdRaw: string) {
               createdAt: true,
               user: true,
             },
-
           },
         },
       }),
@@ -221,12 +222,87 @@ export async function Get_Environment_Overview(environmentIdRaw: string) {
       }),
     ])
 
+    // Sum only payments due on or before today's end per installment
+    const todayEndMs = endOfLocalDay(new Date()).getTime()
+    const duePaidByInstallmentId = new Map<string, number>()
+
+    for (const pay of rawPayments) {
+      const instId = pay.installment?.id
+      if (!instId) continue
+      const createdAtMs = new Date(pay.createdAt).getTime()
+      if (!Number.isNaN(createdAtMs) && createdAtMs <= todayEndMs) {
+        duePaidByInstallmentId.set(
+          instId,
+          (duePaidByInstallmentId.get(instId) ?? 0) + Number(pay.amountPaid || 0)
+        )
+      }
+    }
+
+    // Settle any installments whose stored balance is ahead/behind due days
+    const syncedBalanceByInstallmentId = new Map<
+      string,
+      { currentAmount: number; remainingAmount: number; status: string }
+    >()
+    const syncUpdates: Promise<unknown>[] = []
+
+    for (const client of rawClients) {
+      for (const inst of client.installments) {
+        const duePaid = duePaidByInstallmentId.get(inst.id) ?? 0
+        const totalContract =
+          Number(inst.principalAmount || 0) + Number(inst.profitAmount || 0)
+        const nextRemainingAmount = Math.max(0, totalContract - duePaid)
+        const nextStatus = nextRemainingAmount === 0 ? "COMPLETED" : "ACTIVE"
+
+        const drifted =
+          Number(inst.currentAmount || 0) !== duePaid ||
+          Number(inst.remainingAmount || 0) !== nextRemainingAmount ||
+          inst.status !== nextStatus
+
+        if (drifted) {
+          syncedBalanceByInstallmentId.set(inst.id, {
+            currentAmount: duePaid,
+            remainingAmount: nextRemainingAmount,
+            status: nextStatus,
+          })
+
+          syncUpdates.push(
+            db.installment.update({
+              where: { id: inst.id },
+              data: {
+                currentAmount: duePaid,
+                remainingAmount: nextRemainingAmount,
+                status: nextStatus,
+              },
+            })
+          )
+        }
+      }
+    }
+
+    if (syncUpdates.length > 0) {
+      await Promise.all(syncUpdates)
+    }
+
     // Resolve delivery names ONCE for all payments
     const resolvedPayments = await resolveDeliveryNames(rawPayments)
 
+    // Keep payment installment remainingAmount consistent with settled balances
+    const normalizedPayments = resolvedPayments.map((pay) => {
+      const instId = pay.installment?.id
+      const synced = instId ? syncedBalanceByInstallmentId.get(instId) : undefined
+      if (!pay.installment || !synced) return pay
+      return {
+        ...pay,
+        installment: {
+          ...pay.installment,
+          remainingAmount: synced.remainingAmount,
+        },
+      }
+    })
+
     // Group payments by installmentId in a single pass
-    const paymentsByInstallmentId = new Map<string, typeof resolvedPayments>()
-    for (const pay of resolvedPayments) {
+    const paymentsByInstallmentId = new Map<string, typeof normalizedPayments>()
+    for (const pay of normalizedPayments) {
       const instId = pay.installment?.id
       if (!instId) continue
       const list = paymentsByInstallmentId.get(instId)
@@ -239,16 +315,20 @@ export async function Get_Environment_Overview(environmentIdRaw: string) {
 
     const clients = rawClients.map((client) => ({
       ...client,
-      installments: client.installments.map((inst) => ({
-        ...inst,
-        dailyPays: paymentsByInstallmentId.get(inst.id) ?? [],
-      })),
+      installments: client.installments.map((inst) => {
+        const synced = syncedBalanceByInstallmentId.get(inst.id)
+        return {
+          ...inst,
+          ...(synced ?? {}),
+          dailyPays: paymentsByInstallmentId.get(inst.id) ?? [],
+        }
+      }),
     }))
 
     return {
       ok: true as const,
       clients,
-      payments: resolvedPayments,
+      payments: normalizedPayments,
     }
   } catch (err: unknown) {
     console.error("Get_Environment_Overview error:", err)
@@ -267,7 +347,7 @@ export async function Get_Delivery_Tasks_And_Daily_History(
 
     const { environment } = authCheck
 
-    const [clients, rawPayments] = await Promise.all([
+    const [rawClients, rawPayments] = await Promise.all([
       db.client.findMany({
         where: { environmentId: environment.id },
         orderBy: { clientName: 'asc' },
@@ -327,10 +407,109 @@ export async function Get_Delivery_Tasks_And_Daily_History(
 
     const payments = await resolveDeliveryNames(rawPayments)
 
+    // Sum only payments due on or before today's end per installment
+    const todayEndMs = endOfLocalDay(new Date()).getTime()
+    const duePaidByInstallmentId = new Map<string, number>()
+
+    for (const pay of payments) {
+      const instId = pay.installment?.id
+      if (!instId) continue
+      const createdAtMs = new Date(pay.createdAt).getTime()
+      if (!Number.isNaN(createdAtMs) && createdAtMs <= todayEndMs) {
+        duePaidByInstallmentId.set(
+          instId,
+          (duePaidByInstallmentId.get(instId) ?? 0) + Number(pay.amountPaid || 0)
+        )
+      }
+    }
+
+    // Settle drifted installment balances day-by-day
+    const syncedBalanceByInstallmentId = new Map<
+      string,
+      { currentAmount: number; remainingAmount: number; status: string }
+    >()
+    const syncUpdates: Promise<unknown>[] = []
+
+    for (const client of rawClients) {
+      for (const inst of client.installments) {
+        const duePaid = duePaidByInstallmentId.get(inst.id) ?? 0
+        const totalContract =
+          Number(inst.principalAmount || 0) + Number(inst.profitAmount || 0)
+        const nextRemainingAmount = Math.max(0, totalContract - duePaid)
+        const nextStatus = nextRemainingAmount === 0 ? 'COMPLETED' : 'ACTIVE'
+
+        const drifted =
+          Number(inst.currentAmount || 0) !== duePaid ||
+          Number(inst.remainingAmount || 0) !== nextRemainingAmount ||
+          inst.status !== nextStatus
+
+        if (drifted) {
+          syncedBalanceByInstallmentId.set(inst.id, {
+            currentAmount: duePaid,
+            remainingAmount: nextRemainingAmount,
+            status: nextStatus,
+          })
+
+          syncUpdates.push(
+            db.installment.update({
+              where: { id: inst.id },
+              data: {
+                currentAmount: duePaid,
+                remainingAmount: nextRemainingAmount,
+                status: nextStatus,
+              },
+            })
+          )
+        }
+      }
+    }
+
+    if (syncUpdates.length > 0) {
+      await Promise.all(syncUpdates)
+    }
+
+    const normalizedPayments = payments.map((pay) => {
+      const instId = pay.installment?.id
+      const synced = instId ? syncedBalanceByInstallmentId.get(instId) : undefined
+      if (!pay.installment || !synced) return pay
+      return {
+        ...pay,
+        installment: {
+          ...pay.installment,
+          remainingAmount: synced.remainingAmount,
+        },
+      }
+    })
+
+    // Group all dailyPays (including future advance rows) by installmentId for DailyCutForm
+    const paymentsByInstallmentId = new Map<string, typeof normalizedPayments>()
+    for (const pay of normalizedPayments) {
+      const instId = pay.installment?.id
+      if (!instId) continue
+      const list = paymentsByInstallmentId.get(instId)
+      if (list) {
+        list.push(pay)
+      } else {
+        paymentsByInstallmentId.set(instId, [pay])
+      }
+    }
+
+    const clients = rawClients.map((client) => ({
+      ...client,
+      installments: client.installments.map((inst) => {
+        const synced = syncedBalanceByInstallmentId.get(inst.id)
+        return {
+          ...inst,
+          ...(synced ?? {}),
+          dailyPays: paymentsByInstallmentId.get(inst.id) ?? [],
+        }
+      }),
+    }))
+
     return {
       ok: true as const,
       clients,
-      payments,
+      payments: normalizedPayments,
     }
   } catch (err: unknown) {
     console.error('Get_Delivery_Tasks_And_Daily_History error:', err)
@@ -1234,15 +1413,117 @@ export async function Get_Clients(environmentIdRaw: string) {
 
 
 
+
+
+
+function splitAmountAcrossDays(totalAmount: number, daysCount: number): number[] {
+  const safeTotal = Math.round(totalAmount)
+  const safeDays = Math.max(1, Math.floor(daysCount))
+  const base = Math.floor(safeTotal / safeDays)
+  const remainder = safeTotal - base * safeDays
+
+  return Array.from({ length: safeDays }, (_, idx) =>
+    idx === 0 ? base + remainder : base
+  )
+}
+
+function buildDayNoonDate(baseNow: Date, offsetDays: number): Date {
+  return new Date(
+    baseNow.getFullYear(),
+    baseNow.getMonth(),
+    baseNow.getDate() + offsetDays,
+    12,
+    0,
+    0,
+    0
+  )
+}
+
+function startOfLocalDay(date: Date): Date {
+  return new Date(
+    date.getFullYear(),
+    date.getMonth(),
+    date.getDate(),
+    0,
+    0,
+    0,
+    0
+  )
+}
+
+function endOfLocalDay(date: Date, offsetDays = 0): Date {
+  return new Date(
+    date.getFullYear(),
+    date.getMonth(),
+    date.getDate() + offsetDays,
+    23,
+    59,
+    59,
+    999
+  )
+}
+
+function toLocalDayKey(date: Date): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+export async function Sync_Installment_Balance_To_Today(installmentId: string) {
+  const inst = await db.installment.findUnique({
+    where: { id: installmentId },
+    select: {
+      id: true,
+      principalAmount: true,
+      profitAmount: true,
+      dailyPays: {
+        where: { createdAt: { lte: endOfLocalDay(new Date()) } },
+        select: { amountPaid: true },
+      },
+    },
+  })
+  if (!inst) return null
+
+  const appliedPaid = inst.dailyPays.reduce(
+    (sum, p) => sum + Number(p.amountPaid || 0),
+    0
+  )
+  const totalContract =
+    Number(inst.principalAmount || 0) + Number(inst.profitAmount || 0)
+  const remainingAmount = Math.max(0, totalContract - appliedPaid)
+  const status = remainingAmount === 0 ? 'COMPLETED' : 'ACTIVE'
+
+  return db.installment.update({
+    where: { id: inst.id },
+    data: {
+      currentAmount: appliedPaid,
+      remainingAmount,
+      status,
+    },
+    select: {
+      id: true,
+      currentAmount: true,
+      remainingAmount: true,
+      status: true,
+    },
+  })
+}
+
 export async function Record_Daily_Pay(params: {
   installmentId: string
   amountPaid: number
+  advanceDays?: number
   deliveryName?: string | null
   note?: string | null
 }) {
   try {
     const installmentId = params.installmentId?.trim()
-    const amountPaid = Number(params.amountPaid)
+    const amountPaid = Math.round(Number(params.amountPaid))
+    const advanceDays = Math.min(
+      365,
+      Math.max(1, Math.floor(Number(params.advanceDays) || 1))
+    )
 
     if (!installmentId) {
       return { ok: false as const, error: 'معرّف القسط غير صالح.' }
@@ -1269,7 +1550,6 @@ export async function Record_Daily_Pay(params: {
       return { ok: false as const, error: 'القسط غير موجود.' }
     }
 
-    // Authorize user & get their ID/details
     const authCheck = await getAuthorizedUserAndEnv(installment.environmentId)
     if (!authCheck.ok) {
       return authCheck
@@ -1302,88 +1582,107 @@ export async function Record_Daily_Pay(params: {
       authUserId ||
       null
 
-    // Strict start-of-day to end-of-day window in server local time
     const now = new Date()
-    const startOfDay = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate(),
-      0,
-      0,
-      0,
-      0
-    )
-    const endOfDay = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate(),
-      23,
-      59,
-      59,
-      999
-    )
+    const startOfDay = startOfLocalDay(now)
+    const endOfCoveredDay = endOfLocalDay(now, advanceDays - 1)
 
-    const existingTodayPay = await db.dailyPays.findFirst({
+    const overlappingPay = await db.dailyPays.findFirst({
       where: {
         installmentId,
         createdAt: {
           gte: startOfDay,
-          lte: endOfDay,
+          lte: endOfCoveredDay,
         },
       },
-      select: { id: true },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true, createdAt: true },
     })
 
-    if (existingTodayPay) {
+    if (overlappingPay) {
+      const conflictDayKey = toLocalDayKey(new Date(overlappingPay.createdAt))
+      const todayKey = toLocalDayKey(now)
       return {
         ok: false as const,
         error:
-          'تم تسجيل دفعة لهذا القسط اليوم بالفعل. يُسمح بدفعة واحدة فقط في اليوم.',
+          conflictDayKey === todayKey
+            ? 'تم تسجيل دفعة لهذا القسط اليوم بالفعل. يُسمح بدفعة واحدة فقط في اليوم.'
+            : `يوجد دفعة مسجلة مسبقاً في اليوم ${conflictDayKey} ضمن نطاق الـ ${advanceDays} أيام.`,
       }
     }
 
-    const nextCurrentAmount = Number(installment.currentAmount || 0) + amountPaid
+    const perDayAmounts = splitAmountAcrossDays(amountPaid, advanceDays)
+    const baseNote = params.note?.trim() || null
+
+    const createdPayments = await Promise.all(
+      perDayAmounts.map((dayAmount, offset) =>
+        db.dailyPays.create({
+          data: {
+            installmentId,
+            amountPaid: dayAmount,
+            deliveryName: resolvedDeliveryName,
+            createdAt: buildDayNoonDate(now, offset),
+            note:
+              advanceDays > 1
+                ? [
+                    baseNote,
+                    `يوم ${offset + 1} من ${advanceDays} (دفع مقدم)`,
+                  ]
+                    .filter(Boolean)
+                    .join(' — ')
+                : baseNote,
+          },
+          select: {
+            id: true,
+            amountPaid: true,
+            deliveryName: true,
+            note: true,
+            createdAt: true,
+            installmentId: true,
+          },
+        })
+      )
+    )
+
+    // Only apply payments due up to today's end so future advance days settle day-by-day
+    const todayEnd = endOfLocalDay(now)
+    const duePayments = await db.dailyPays.findMany({
+      where: {
+        installmentId,
+        createdAt: { lte: todayEnd },
+      },
+      select: { amountPaid: true },
+    })
+
+    const nextCurrentAmount = duePayments.reduce(
+      (sum, p) => sum + Number(p.amountPaid || 0),
+      0
+    )
     const totalContract =
       Number(installment.principalAmount || 0) + Number(installment.profitAmount || 0)
     const nextRemainingAmount = Math.max(0, totalContract - nextCurrentAmount)
     const nextStatus = nextRemainingAmount === 0 ? 'COMPLETED' : 'ACTIVE'
 
-    const [createdPayment, updatedInstallment] = await Promise.all([
-      db.dailyPays.create({
-        data: {
-          installmentId,
-          amountPaid,
-          deliveryName: resolvedDeliveryName,
-          note: params.note?.trim() || null,
-        },
-        select: {
-          id: true,
-          amountPaid: true,
-          deliveryName: true,
-          note: true,
-          createdAt: true,
-          installmentId: true,
-        },
-      }),
-      db.installment.update({
-        where: { id: installment.id },
-        data: {
-          currentAmount: nextCurrentAmount,
-          remainingAmount: nextRemainingAmount,
-          status: nextStatus,
-        },
-        select: {
-          id: true,
-          currentAmount: true,
-          remainingAmount: true,
-          status: true,
-        },
-      }),
-    ])
+    const updatedInstallment = await db.installment.update({
+      where: { id: installment.id },
+      data: {
+        currentAmount: nextCurrentAmount,
+        remainingAmount: nextRemainingAmount,
+        status: nextStatus,
+      },
+      select: {
+        id: true,
+        currentAmount: true,
+        remainingAmount: true,
+        status: true,
+      },
+    })
 
     return {
       ok: true as const,
-      payment: createdPayment,
+      payment: createdPayments[0],
+      payments: createdPayments,
+      coveredDays: advanceDays,
+      coveredThroughDate: toLocalDayKey(buildDayNoonDate(now, advanceDays - 1)),
       installment: updatedInstallment,
     }
   } catch (err: unknown) {

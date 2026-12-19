@@ -509,7 +509,7 @@ export default function ComputerGuyClientsBoard({
         </div>
 
         <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
-          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2"> إجمالي الربح </p>
+          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2"> إجمالي المأمول </p>
           <p className="text-lg font-bold text-green-700 mt-1">
             {boardTotals.profit.toLocaleString('en-US')}
           </p>
