@@ -66,12 +66,8 @@ export async function POST(req: NextRequest) {
       where: { id: clientId },
       data: {
         clientName: clientName.trim(),
-        ...(phone !== undefined
-          ? { phone: typeof phone === 'string' && phone.trim() ? phone.trim() : null }
-          : {}),
-        ...(address !== undefined
-          ? { address: typeof address === 'string' && address.trim() ? address.trim() : null }
-          : {}),
+        ...(typeof phone === 'string' && phone.trim() ? { phone: phone.trim() } : {}),
+        ...(typeof address === 'string' && address.trim() ? { address: address.trim() } : {}),
         ...(nextClientImage !== undefined ? { clientImage: nextClientImage } : {}),
         ...(nextIDFrontImage !== undefined ? { IDFrontImage: nextIDFrontImage } : {}),
         ...(nextIDBackImage !== undefined ? { IDBackImage: nextIDBackImage } : {}),
