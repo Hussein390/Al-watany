@@ -42,7 +42,7 @@ interface DailyCutFormProps {
   onSuccess?: () => void
 }
 
-const DAY_PRESETS = [1, 3, 5, 7, 15]
+const DAY_PRESETS = [1, 3, 5, 7, 30]
 
 function toLocalDayKey(value: string | Date | null | undefined): string {
   if (!value) return ''
@@ -198,6 +198,22 @@ export default function DailyCutForm({
     return client ? [client] : []
   }, [clients, client])
 
+  const [searchQuery, setSearchQuery] = useState<string>('')
+
+  const filteredClients = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return clientList
+    return clientList.filter((c) => {
+      const nameMatch = c.clientName.toLowerCase().includes(q)
+      const phoneMatch = (c.phone ?? '').toLowerCase().includes(q)
+      const addressMatch = (c.address ?? '').toLowerCase().includes(q)
+      const stuffMatch = (c.installments ?? []).some((inst) =>
+        inst.stufName.toLowerCase().includes(q)
+      )
+      return nameMatch || phoneMatch || addressMatch || stuffMatch
+    })
+  }, [clientList, searchQuery])
+
   const [selectedClientId, setSelectedClientId] = useState<string>(
     defaultClientId || client?.id || clientList[0]?.id || ''
   )
@@ -219,10 +235,23 @@ export default function DailyCutForm({
     })
   }, [clientList, defaultClientId, client?.id])
 
+  // Keep selected client in sync when search narrows the list
+  useEffect(() => {
+    if (!searchQuery.trim() || filteredClients.length === 0) return
+    if (!filteredClients.some((c) => c.id === selectedClientId)) {
+      setSelectedClientId(filteredClients[0].id)
+    }
+  }, [searchQuery, filteredClients, selectedClientId])
+
   const activeClient = useMemo(() => {
     if (clientList.length === 0) return null
-    return clientList.find((c) => c.id === selectedClientId) ?? clientList[0]
-  }, [clientList, selectedClientId])
+    return (
+      filteredClients.find((c) => c.id === selectedClientId) ??
+      clientList.find((c) => c.id === selectedClientId) ??
+      filteredClients[0] ??
+      clientList[0]
+    )
+  }, [clientList, filteredClients, selectedClientId])
 
   const installments = useMemo(
     () => activeClient?.installments ?? [],
@@ -488,6 +517,32 @@ export default function DailyCutForm({
         ) : (
           <>
             <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="collectorClientSearch">بحث عن مشترك</Label>
+                {searchQuery.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="text-[11px] font-bold text-blue-600 hover:underline cursor-pointer"
+                  >
+                    مسح البحث ({filteredClients.length})
+                  </button>
+                )}
+              </div>
+              <input
+                id="collectorClientSearch"
+                type="search"
+                name="collector_client_search"
+                autoComplete="off"
+                data-lpignore="true"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="ابحث بالاسم، رقم الهاتف، العنوان، أو المادة..."
+                className="w-full p-2.5 border border-sky-200 rounded-xl bg-white text-slate-900 font-medium text-sm focus:outline-none focus:ring-2 focus:ring-sky-400"
+              />
+            </div>
+
+            <div className="space-y-1.5">
               <Label htmlFor="collectorClientSelect">اختر المشترك</Label>
               <select
                 id="collectorClientSelect"
@@ -495,33 +550,39 @@ export default function DailyCutForm({
                 onChange={(e) => handleClientChange(e.target.value)}
                 className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm focus:outline-none focus:ring-2 focus:ring-sky-400"
               >
-                {clientList.map((c) => {
-                  const activeInsts = (c.installments ?? []).filter(
-                    (i) => Number(i.remainingAmount || 0) > 0 && i.status !== 'COMPLETED'
-                  )
-                  const allCovered =
-                    activeInsts.length > 0 &&
-                    activeInsts.every((i) =>
-                      Boolean(getInstallmentCoverageEndKey(i, todayKey, coveredUntilMap))
+                {filteredClients.length === 0 ? (
+                  <option value="" disabled>
+                    لا توجد نتائج مطابقة للبحث
+                  </option>
+                ) : (
+                  filteredClients.map((c) => {
+                    const activeInsts = (c.installments ?? []).filter(
+                      (i) => Number(i.remainingAmount || 0) > 0 && i.status !== 'COMPLETED'
                     )
-                  const latestCoverage = activeInsts.reduce((max, i) => {
-                    const k = getInstallmentCoverageEndKey(i, todayKey, coveredUntilMap)
-                    return k > max ? k : max
-                  }, '')
+                    const allCovered =
+                      activeInsts.length > 0 &&
+                      activeInsts.every((i) =>
+                        Boolean(getInstallmentCoverageEndKey(i, todayKey, coveredUntilMap))
+                      )
+                    const latestCoverage = activeInsts.reduce((max, i) => {
+                      const k = getInstallmentCoverageEndKey(i, todayKey, coveredUntilMap)
+                      return k > max ? k : max
+                    }, '')
 
-                  return (
-                    <option
-                      key={c.id}
-                      value={c.id}
-                      className="bg-sky-50 text-black font-bold"
-                    >
-                      {c.clientName} {c.phone ? `(${c.phone})` : ''}
-                      {allCovered && latestCoverage
-                        ? ` — [مغطى حتى ${latestCoverage}]`
-                        : ''}
-                    </option>
-                  )
-                })}
+                    return (
+                      <option
+                        key={c.id}
+                        value={c.id}
+                        className="bg-sky-50 text-black font-bold"
+                      >
+                        {c.clientName} {c.phone ? `(${c.phone})` : ''}
+                        {allCovered && latestCoverage
+                          ? ` — [مغطى حتى ${latestCoverage}]`
+                          : ''}
+                      </option>
+                    )
+                  })
+                )}
               </select>
 
               {activeClient && (
@@ -634,7 +695,7 @@ export default function DailyCutForm({
                             : 'bg-white text-slate-700 border-slate-200 hover:bg-sky-50'
                             }`}
                         >
-                          {preset === 1 ? 'يوم واحد' : `${preset} أيام`}
+                          {preset === 1 ? 'يوم واحد' : `${preset} يوم`}
                         </button>
                       )
                     })}
@@ -646,7 +707,7 @@ export default function DailyCutForm({
                     <Label htmlFor="collectorDaysInput">عدد الأيام المدفوعة</Label>
                     <input
                       id="collectorDaysInput"
-                      type="text"
+                      type="number"
                       inputMode="numeric"
                       dir="ltr"
                       disabled={isCoveredToday || submitting}

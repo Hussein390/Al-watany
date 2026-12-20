@@ -410,6 +410,23 @@ export default function ComputerGuyClientsBoard({
     setLightboxPhoto({ url, title, subtitle })
   }
 
+  // lock profit
+  const [profitUnlocked, setProfitUnlocked] = useState<boolean>(false)
+  const [showProfitPrompt, setShowProfitPrompt] = useState<boolean>(false)
+  const [profitCodeInput, setProfitCodeInput] = useState<string>('')
+  const [profitCodeError, setProfitCodeError] = useState<string>('')
+
+  useEffect(() => {
+    if (!profitUnlocked) return
+    const timer = window.setTimeout(() => {
+      setProfitUnlocked(false)
+      setShowProfitPrompt(false)
+      setProfitCodeInput('')
+      setProfitCodeError('')
+    }, 30_000)
+    return () => window.clearTimeout(timer)
+  }, [profitUnlocked])
+
   return (
     <div dir="rtl" className="max-w-6xl w-full mx-auto px-4 py-6 text-right space-y-6">
       {/* Header & Actions */}
@@ -451,6 +468,7 @@ export default function ComputerGuyClientsBoard({
           <input
             id="boardSearch"
             type="text"
+            autoComplete="off"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="اكتب للبحث الفوري..."
@@ -508,11 +526,109 @@ export default function ComputerGuyClientsBoard({
           </p>
         </div>
 
-        <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
-          <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2"> إجمالي المأمول </p>
-          <p className="text-lg font-bold text-green-700 mt-1">
-            {boardTotals.profit.toLocaleString('en-US')}
-          </p>
+        <div
+          className={
+            profitUnlocked
+              ? 'bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3 transition-colors'
+              : 'profit-wave-locked border border-fuchsia-300/80 rounded-2xl font-medium shadow-md p-3 text-white relative overflow-hidden'
+          }
+        >
+          <div
+            className={`flex items-center justify-between gap-2 border-b pb-2 ${profitUnlocked ? 'border-slate-200' : 'border-white/30'
+              }`}
+          >
+            <p className={`text-xs font-bold ${profitUnlocked ? 'text-slate-500' : 'text-white'}`}>
+              إجمالي المأمول
+            </p>
+
+            {profitUnlocked ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setProfitUnlocked(false)
+                  setShowProfitPrompt(false)
+                  setProfitCodeInput('')
+                  setProfitCodeError('')
+                }}
+                className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-800 cursor-pointer"
+              >
+                إخفاء
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowProfitPrompt((prev) => !prev)
+                  setProfitCodeError('')
+                }}
+                className="text-[11px] font-extrabold px-2 py-0.5 rounded-lg bg-black/30 hover:bg-black/45 text-white border border-white/40 cursor-pointer"
+              >
+                {showProfitPrompt ? 'إلغاء' : 'الرمز'}
+              </button>
+            )}
+          </div>
+
+          {profitUnlocked ? (
+            <p className="text-lg font-bold text-green-700 mt-1">
+              {boardTotals.profit.toLocaleString('en-US')}
+            </p>
+          ) : (
+            <div className="mt-1.5 space-y-1.5 relative z-10">
+              <p className="text-lg font-black tracking-[0.3em] text-white/95">••••••</p>
+
+              {showProfitPrompt && (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="password"
+                    name="profit_pin_guard"
+                    autoComplete="new-password"
+                    data-lpignore="true"
+                    inputMode="numeric"
+                    value={profitCodeInput}
+                    onChange={(e) => {
+                      setProfitCodeInput(e.target.value)
+                      if (profitCodeError) setProfitCodeError('')
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        if (profitCodeInput.trim() === '2026') {
+                          setProfitUnlocked(true)
+                          setShowProfitPrompt(false)
+                          setProfitCodeInput('')
+                          setProfitCodeError('')
+                        } else {
+                          setProfitCodeError('رمز غير صحيح')
+                        }
+                      }
+                    }}
+                    placeholder="الرمز"
+                    className="w-full px-2 py-1 rounded-lg bg-black/35 text-white placeholder:text-white/75 border border-white/50 text-xs font-bold focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (profitCodeInput.trim() === '2026') {
+                        setProfitUnlocked(true)
+                        setShowProfitPrompt(false)
+                        setProfitCodeInput('')
+                        setProfitCodeError('')
+                      } else {
+                        setProfitCodeError('رمز غير صحيح')
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-white text-slate-900 text-xs font-extrabold shrink-0 cursor-pointer"
+                  >
+                    فتح
+                  </button>
+                </div>
+              )}
+
+              {profitCodeError && (
+                <p className="text-[11px] font-bold text-yellow-100">{profitCodeError}</p>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -599,19 +715,19 @@ export default function ComputerGuyClientsBoard({
 
                 <div className="grid grid-cols-3 gap-2 text-center text-xs">
                   <div className="p-2 rounded-xl bg-blue-50/70 border border-blue-100">
-                    <p className="text-slate-500">الإجمالي</p>
+                    <p className="text-slate-500">الكلي</p>
                     <p className="font-bold text-blue-900 mt-0.5">
                       {summary.totalTaken.toLocaleString('en-US')}
                     </p>
                   </div>
                   <div className="p-2 rounded-xl bg-emerald-50/80 border border-emerald-200">
-                    <p className="text-slate-500">ما دفعوه</p>
+                    <p className="text-slate-500">الواصل</p>
                     <p className="font-bold text-emerald-800 mt-0.5">
                       {summary.totalPaid.toLocaleString('en-US')}
                     </p>
                   </div>
                   <div className="p-2 rounded-xl bg-rose-50/80 border border-rose-200">
-                    <p className="text-slate-500">لم يدفعوه</p>
+                    <p className="text-slate-500">الباقي </p>
                     <p className="font-bold text-rose-800 mt-0.5">
                       {summary.totalUnpaid.toLocaleString('en-US')}
                     </p>

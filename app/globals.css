@@ -15,3 +15,28 @@
     background: #ffffff !important;
   }
 }
+
+@keyframes profitWave {
+  0% {
+    background-position: 0% 50%;
+  }
+
+  50% {
+    background-position: 100% 50%;
+  }
+
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.profit-wave-locked {
+  background: linear-gradient(-45deg,
+      #25171e,
+      #29125c,
+      #16272b,
+      #745115,
+      #4d1732);
+  background-size: 320% 320%;
+  animation: profitWave 7s ease-in-out infinite;
+}

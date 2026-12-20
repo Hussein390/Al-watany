@@ -48,7 +48,7 @@ export default function Search() {
         placeholder="Search for environment"
         value={name}
         onChange={(e) => setName(e.target.value)}
-        className="bg-slate-50 border rounded-2xl h-11 font-medium border-blue-200 shadow-md p-3"
+        className="bg-slate-50 w-20 md:w-auto border rounded-2xl h-11 font-medium border-blue-200 shadow-md md:p-3"
       />
       {name !== "" || !name || envirnoments ? (
         <div className="absolute top-16 left-3 bg-slate-200 shadow-sm shadow-blue-200">

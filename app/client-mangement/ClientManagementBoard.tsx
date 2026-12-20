@@ -170,6 +170,71 @@ function getClientStats(client: ManagedClientRecord) {
   }
 }
 
+function parseLocationPaste(raw: string): {
+  address: string
+  latitude: number | null
+  longitude: number | null
+} {
+  const trimmed = raw.trim()
+  if (!trimmed) return { address: '', latitude: null, longitude: null }
+
+  const coordMatch =
+    trimmed.match(/@(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)/) ||
+    trimmed.match(/[?&](?:q|query|ll)=(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)/) ||
+    trimmed.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/)
+
+  if (coordMatch) {
+    const lat = Number(coordMatch[1])
+    const lng = Number(coordMatch[2])
+    if (
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      lat >= -90 &&
+      lat <= 90 &&
+      lng >= -180 &&
+      lng <= 180
+    ) {
+      return {
+        address: trimmed.startsWith('http') ? `${lat}, ${lng}` : trimmed,
+        latitude: lat,
+        longitude: lng,
+      }
+    }
+  }
+
+  return { address: trimmed, latitude: null, longitude: null }
+}
+
+function readImageFileAsDataUrl(
+  file: File,
+  maxWidth = 1024,
+  quality = 0.82
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error('تعذر قراءة الملف'))
+    reader.onload = () => {
+      const img = new Image()
+      img.onerror = () => resolve(String(reader.result || ''))
+      img.onload = () => {
+        const scale = Math.min(1, maxWidth / img.width)
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.round(img.width * scale))
+        canvas.height = Math.max(1, Math.round(img.height * scale))
+        const ctx = canvas.getContext('2d')
+        if (!ctx) {
+          resolve(String(reader.result || ''))
+          return
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+        resolve(canvas.toDataURL('image/jpeg', quality))
+      }
+      img.src = String(reader.result || '')
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
 export default function ClientManagementBoard({
   environmentId,
   initialClients = [],
@@ -190,6 +255,9 @@ export default function ClientManagementBoard({
   const [editingClient, setEditingClient] = useState<ManagedClientRecord | null>(null)
   const [editName, setEditName] = useState<string>('')
   const [editPhone, setEditPhone] = useState<string>('')
+  const [editLocationInput, setEditLocationInput] = useState<string>('')
+  const [editLatitude, setEditLatitude] = useState<number | null>(null)
+  const [editLongitude, setEditLongitude] = useState<number | null>(null)
   const [editAddress, setEditAddress] = useState<string>('')
   const [editClientImage, setEditClientImage] = useState<string>('')
   const [editIDFrontImage, setEditIDFrontImage] = useState<string>('')
@@ -204,6 +272,7 @@ export default function ClientManagementBoard({
   const [selectedUserId, setSelectedUserId] = useState<string>('')
   const [busyId, setBusyId] = useState<string | null>(null)
   const [fetchedUsers, setFetchedUsers] = useState<InstallmentUserInfo[]>([])
+
   // Only allow ADMIN, VIEWER, or environment owner (exclude DELIVERY)
   const availableUsers = useMemo<InstallmentUserInfo[]>(() => {
     const map = new Map<string, InstallmentUserInfo>()
@@ -236,14 +305,15 @@ export default function ClientManagementBoard({
 
     setLoading(true)
     try {
-
-      const res = await Get_Environment_Overview(envId)
+      const [res, creatorsRes] = await Promise.all([
+        Get_Environment_Overview(envId),
+        Get_Environment_Creator_Users(envId),
+      ])
       if (!res.ok) {
         showAlert(res.error || 'فشل جلب بيانات العملاء', false)
         return
       }
       setClients((res.clients ?? []) as ManagedClientRecord[])
-      const creatorsRes = await Get_Environment_Creator_Users(envId)
       if (creatorsRes.ok && Array.isArray(creatorsRes.users)) {
         setFetchedUsers(creatorsRes.users)
       }
@@ -294,6 +364,13 @@ export default function ClientManagementBoard({
     setEditingClient(client)
     setEditName(client.clientName || '')
     setEditPhone(client.phone || '')
+    setEditLocationInput(
+      client.latitude != null && client.longitude != null
+        ? `${client.latitude}, ${client.longitude}`
+        : client.address || ''
+    )
+    setEditLatitude(client.latitude ?? null)
+    setEditLongitude(client.longitude ?? null)
     setEditAddress(client.address || '')
     setEditClientImage(client.clientImage || '')
     setEditIDFrontImage(client.IDFrontImage || '')
@@ -315,16 +392,22 @@ export default function ClientManagementBoard({
       return
     }
 
+    const parsedLoc = parseLocationPaste(editLocationInput)
+    const nextLat = parsedLoc.latitude ?? editLatitude ?? editingClient.latitude ?? null
+    const nextLng = parsedLoc.longitude ?? editLongitude ?? editingClient.longitude ?? null
+    const nextAddress =
+      editAddress.trim() || parsedLoc.address || editLocationInput.trim()
+
     const payload: EditClientPayload = {
       clientId: editingClient.id,
       clientName: trimmedName,
       phone: editPhone.trim(),
-      address: editAddress.trim(),
+      address: nextAddress,
       clientImage: editClientImage.trim() || null,
       IDFrontImage: editIDFrontImage.trim() || null,
       IDBackImage: editIDBackImage.trim() || null,
-      latitude: editingClient.latitude ?? null,
-      longitude: editingClient.longitude ?? null,
+      latitude: nextLat,
+      longitude: nextLng,
     }
 
     const previousClients = clients
@@ -342,6 +425,8 @@ export default function ClientManagementBoard({
             clientImage: payload.clientImage,
             IDFrontImage: payload.IDFrontImage,
             IDBackImage: payload.IDBackImage,
+            latitude: payload.latitude ?? null,
+            longitude: payload.longitude ?? null,
           }
           : c
       )
@@ -487,7 +572,6 @@ export default function ClientManagementBoard({
     const previousClients = clients
     setBusyId(clientId)
 
-    // Optimistic remove
     setClients((prev) => prev.filter((c) => c.id !== clientId))
     if (managingClientId === clientId) {
       setManagingClientId(null)
@@ -624,7 +708,8 @@ export default function ClientManagementBoard({
         </Label>
         <input
           id="manageClientSearch"
-          type="text"
+          type="search"
+          autoComplete="off"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           placeholder="ابحث عن عميل أو مادة..."
@@ -729,7 +814,7 @@ export default function ClientManagementBoard({
                 {/* Client Financial Snapshot */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
                   <div className="p-2 rounded-xl bg-white border border-slate-200">
-                    <p className="text-slate-500"> الكلي</p>
+                    <p className="text-slate-500">الكلي</p>
                     <p className="font-bold text-slate-900 mt-0.5">
                       {formatMoney(stats.totalContract)}
                     </p>
@@ -798,7 +883,7 @@ export default function ClientManagementBoard({
           <form
             onSubmit={(e) => void handleSaveClientEdit(e)}
             onClick={(e) => e.stopPropagation()}
-            className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6 space-y-4 text-right"
+            className="bg-white rounded-2xl shadow-2xl w-full max-w-xl max-h-[90vh] overflow-y-auto p-6 space-y-4 text-right"
           >
             <div className="flex items-center justify-between border-b pb-3">
               <h3 className="text-lg font-bold text-slate-900">
@@ -839,17 +924,114 @@ export default function ClientManagementBoard({
             </div>
 
             <div className="space-y-1">
-              <Label htmlFor="editClientAddress">العنوان</Label>
+              <Label htmlFor="editClientLocationPaste">
+                الموقع (لصق إحداثيات أو رابط خرائط Google)
+              </Label>
+              <input
+                id="editClientLocationPaste"
+                type="text"
+                dir="ltr"
+                value={editLocationInput}
+                onChange={(e) => {
+                  const val = e.target.value
+                  setEditLocationInput(val)
+                  const parsed = parseLocationPaste(val)
+                  setEditLatitude(parsed.latitude)
+                  setEditLongitude(parsed.longitude)
+                  if (
+                    parsed.latitude != null &&
+                    parsed.longitude != null &&
+                    !editAddress.trim()
+                  ) {
+                    setEditAddress(`${parsed.latitude}, ${parsed.longitude}`)
+                  }
+                }}
+                placeholder="مثال: 33.3152, 44.3661 أو رابط Google Maps"
+                className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm"
+              />
+              {editLatitude != null && editLongitude != null && (
+                <p className="text-[11px] text-emerald-700 font-bold" dir="ltr">
+                  تم التقاط الإحداثيات: {editLatitude.toFixed(6)},{' '}
+                  {editLongitude.toFixed(6)}
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <Label htmlFor="editClientAddress">وصف العنوان (اختياري)</Label>
               <input
                 id="editClientAddress"
                 type="text"
                 value={editAddress}
                 onChange={(e) => setEditAddress(e.target.value)}
+                placeholder="المنطقة / الشارع / أقرب نقطة دالة"
                 className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm"
               />
             </div>
 
-
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+              {[
+                {
+                  id: 'editClientImgFile',
+                  label: 'صورة العميل',
+                  value: editClientImage,
+                  setValue: setEditClientImage,
+                },
+                {
+                  id: 'editIdFrontFile',
+                  label: 'الهوية (الوجه)',
+                  value: editIDFrontImage,
+                  setValue: setEditIDFrontImage,
+                },
+                {
+                  id: 'editIdBackFile',
+                  label: 'الهوية (الظهر)',
+                  value: editIDBackImage,
+                  setValue: setEditIDBackImage,
+                },
+              ].map((slot) => (
+                <div
+                  key={slot.id}
+                  className="p-2.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2 text-center"
+                >
+                  <Label htmlFor={slot.id} className="text-xs font-bold block">
+                    {slot.label}
+                  </Label>
+                  {slot.value ? (
+                    <img
+                      src={slot.value}
+                      alt={slot.label}
+                      className="w-full h-24 object-cover rounded-lg border border-slate-200"
+                    />
+                  ) : (
+                    <div className="w-full h-24 rounded-lg border border-dashed border-slate-300 flex items-center justify-center text-[11px] text-slate-400">
+                      لا توجد صورة
+                    </div>
+                  )}
+                  <input
+                    id={slot.id}
+                    type="file"
+                    accept="image/*"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0]
+                      if (!file) return
+                      const dataUrl = await readImageFileAsDataUrl(file)
+                      slot.setValue(dataUrl)
+                    }}
+                    className="block w-full text-[11px] text-slate-600 file:mr-0 file:py-1 file:px-2 file:rounded-lg file:border-0 file:text-[11px] file:font-bold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer"
+                  />
+                  {slot.value && (
+                    <button
+                      type="button"
+                      onClick={() => slot.setValue('')}
+                      className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                    >
+                      إزالة الصورة
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
 
             <div className="flex items-center justify-end gap-2 pt-3 border-t">
               <Button
@@ -959,7 +1141,8 @@ export default function ClientManagementBoard({
                                 setEditingUserInstId(null)
                               } else {
                                 setEditingUserInstId(inst.id)
-                                const currentIsAllowed = inst.user && isAllowedCreatorUser(inst.user)
+                                const currentIsAllowed =
+                                  inst.user && isAllowedCreatorUser(inst.user)
                                 setSelectedUserId(
                                   currentIsAllowed && inst.user?.id
                                     ? inst.user.id
@@ -1028,7 +1211,11 @@ export default function ClientManagementBoard({
                             <Button
                               type="button"
                               size="sm"
-                              disabled={isBusy || !selectedUserId.trim() || availableUsers.length === 0}
+                              disabled={
+                                isBusy ||
+                                !selectedUserId.trim() ||
+                                availableUsers.length === 0
+                              }
                               onClick={() =>
                                 void handleUpdateInstallmentUser(
                                   managingClient.id,
