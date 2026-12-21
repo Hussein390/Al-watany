@@ -203,11 +203,13 @@ function getClientSummary(client: ComputerGuyClient) {
   let totalProfit = 0
   let totalPaidDays = 0
   let totalUnpaidDays = 0
+  let totalPrincipal = 0
 
   const itemsTaken: string[] = []
 
   for (const inst of client.installments ?? []) {
     const profit = Number(inst.profitAmount || 0)
+    const principalAmount = Number(inst.principalAmount || 0)
     const contractTotal = Number(inst.principalAmount || 0) + profit
     const paid = Number(inst.currentAmount || 0)
     const remaining = Math.max(
@@ -221,6 +223,7 @@ function getClientSummary(client: ComputerGuyClient) {
     totalPaid += paid
     totalUnpaid += remaining
     totalProfit += profit
+    totalPrincipal += principalAmount
     if (inst.stufName) itemsTaken.push(inst.stufName)
 
     const dayInfo = getInstallmentDaysInfo(inst)
@@ -235,6 +238,7 @@ function getClientSummary(client: ComputerGuyClient) {
     totalProfit,
     totalPaidDays,
     totalUnpaidDays,
+    totalPrincipal,
     itemsTaken,
   }
 }
@@ -317,7 +321,6 @@ export default function ComputerGuyClientsBoard({
       if (!q) return true
 
       const nameMatch = (c.clientName || '').toLowerCase().includes(q)
-      const addressMatch = (c.address || '').toLowerCase().includes(q)
       const phoneTextMatch = (c.phone || '').toLowerCase().includes(q)
       const phoneDigitMatch =
         qDigits.length > 0 && normalizeDigits(c.phone || '').includes(qDigits)
@@ -325,7 +328,7 @@ export default function ComputerGuyClientsBoard({
         item.toLowerCase().includes(q)
       )
 
-      return nameMatch || addressMatch || phoneTextMatch || phoneDigitMatch || itemMatch
+      return nameMatch || phoneTextMatch || phoneDigitMatch || itemMatch
     })
   }, [clients, searchQuery, statusFilter])
 
@@ -337,9 +340,10 @@ export default function ComputerGuyClientsBoard({
         acc.paid += s.totalPaid
         acc.unpaid += s.totalUnpaid
         acc.profit += s.totalProfit
+        acc.principal += s.totalPrincipal
         return acc
       },
-      { taken: 0, paid: 0, unpaid: 0, profit: 0 }
+      { taken: 0, paid: 0, unpaid: 0, profit: 0, principal: 0 }
     )
   }, [filteredClients])
 
@@ -461,43 +465,7 @@ export default function ComputerGuyClientsBoard({
         </div>
       </div>
 
-      {/* Search & Status Filter */}
-      <div className="bg-slate-50  border rounded-2xl font-medium border-blue-200 shadow-md p-4 grid grid-cols-1 md:grid-cols-3 gap-3 items-end print:hidden">
-        <div className="md:col-span-2 space-y-1">
-          <Label htmlFor="boardSearch">بحث فوري (الاسم، الهاتف، العنوان، أو المادة)</Label>
-          <input
-            id="boardSearch"
-            type="text"
-            autoComplete="off"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="اكتب للبحث الفوري..."
-            className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm focus:outline-none focus:ring-2 focus:ring-sky-400"
-          />
-        </div>
 
-        <div className="space-y-1">
-          <Label htmlFor="boardStatusFilter">حالة الحساب</Label>
-          <select
-            id="boardStatusFilter"
-            value={statusFilter}
-            onChange={(e) =>
-              setStatusFilter(e.target.value as 'ALL' | 'WITH_DEBT' | 'SETTLED')
-            }
-            className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm focus:outline-none focus:ring-2 focus:ring-sky-400"
-          >
-            <option value="ALL" className="bg-sky-50 text-black font-bold">
-              جميع العملاء
-            </option>
-            <option value="WITH_DEBT" className="bg-sky-50 text-black font-bold">
-              عليهم مبالغ متبقية
-            </option>
-            <option value="SETTLED" className="bg-sky-50 text-black font-bold">
-              خالصون / بدون متبقي
-            </option>
-          </select>
-        </div>
-      </div>
 
       {/* Overall Summary Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 print:hidden">
@@ -507,6 +475,7 @@ export default function ComputerGuyClientsBoard({
             {filteredClients.length.toLocaleString('en-US')}
           </p>
         </div>
+
         <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
           <p className="text-xs text-slate-500 border-b-1 border-slate-200 pb-2">الكلي</p>
           <p className="text-lg font-bold text-blue-700 mt-1">
@@ -632,6 +601,43 @@ export default function ComputerGuyClientsBoard({
         </div>
       </div>
 
+      {/* Search & Status Filter */}
+      <div className="bg-slate-50  border rounded-2xl font-medium border-blue-200 shadow-md p-4 grid grid-cols-1 md:grid-cols-3 gap-3 items-end print:hidden">
+        <div className="md:col-span-2 space-y-1">
+          <Label htmlFor="boardSearch">بحث فوري (الاسم، الهاتف، أو المادة)</Label>
+          <input
+            id="boardSearch"
+            type="text"
+            autoComplete="off"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="اكتب للبحث الفوري..."
+            className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm focus:outline-none focus:ring-2 focus:ring-sky-400"
+          />
+        </div>
+
+        <div className="space-y-1">
+          <Label htmlFor="boardStatusFilter">حالة الحساب</Label>
+          <select
+            id="boardStatusFilter"
+            value={statusFilter}
+            onChange={(e) =>
+              setStatusFilter(e.target.value as 'ALL' | 'WITH_DEBT' | 'SETTLED')
+            }
+            className="w-full p-2.5 border border-sky-300 rounded-xl bg-sky-50 text-black font-bold text-sm focus:outline-none focus:ring-2 focus:ring-sky-400"
+          >
+            <option value="ALL" className="bg-sky-50 text-black font-bold">
+              جميع العملاء
+            </option>
+            <option value="WITH_DEBT" className="bg-sky-50 text-black font-bold">
+              عليهم مبالغ متبقية
+            </option>
+            <option value="SETTLED" className="bg-sky-50 text-black font-bold">
+              خالصون / بدون متبقي
+            </option>
+          </select>
+        </div>
+      </div>
       {/* Client Cards Grid */}
       {loading && clients.length === 0 ? (
         <div className="bg-white p-10 rounded-2xl border text-center text-sm text-slate-500 print:hidden">

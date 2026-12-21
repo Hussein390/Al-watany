@@ -16,6 +16,7 @@ export interface ReceivedPaymentItem {
   installment?: {
     id: string
     stufName: string
+    dailyAmount?: number
     remainingAmount?: number
     client?: {
       id: string
@@ -84,6 +85,8 @@ export interface DailyReceivedBoardProps {
   ) => Promise<{ ok: boolean; error?: string; payment?: ReceivedPaymentItem }>
 }
 
+const IRAQ_TIME_ZONE = 'Asia/Baghdad'
+
 function formatWithCommas(rawValue: string): string {
   const digitsOnly = rawValue.replace(/[^\d]/g, '')
   if (!digitsOnly) return ''
@@ -100,21 +103,40 @@ function parseSafeDate(value: string | Date | null | undefined): Date | null {
   return Number.isNaN(d.getTime()) ? null : d
 }
 
+function getIraqParts(date: Date): {
+  year: number
+  monthIndex: number
+  day: number
+} {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: IRAQ_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+
+  const year = Number(parts.find((p) => p.type === 'year')?.value ?? 1970)
+  const month = Number(parts.find((p) => p.type === 'month')?.value ?? 1)
+  const day = Number(parts.find((p) => p.type === 'day')?.value ?? 1)
+  return { year, monthIndex: month - 1, day }
+}
+
 function toDayKey(value: string | Date | null | undefined): string {
   const d = parseSafeDate(value)
   if (!d) return ''
-  const y = d.getFullYear()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
+  const { year, monthIndex, day } = getIraqParts(d)
+  const m = String(monthIndex + 1).padStart(2, '0')
+  const dayStr = String(day).padStart(2, '0')
+  return `${year}-${m}-${dayStr}`
 }
 
 function formatDayLabel(dayKey: string): string {
   const [y, m, d] = dayKey.split('-').map(Number)
   if (!y || !m || !d) return dayKey
-  const date = new Date(y, m - 1, d)
-  if (Number.isNaN(date.getTime())) return dayKey
-  return date.toLocaleDateString('ar-IQ', {
+  const utcDate = new Date(Date.UTC(y, m - 1, d, 12, 0, 0))
+  if (Number.isNaN(utcDate.getTime())) return dayKey
+  return utcDate.toLocaleDateString('ar-IQ', {
+    timeZone: IRAQ_TIME_ZONE,
     weekday: 'long',
     year: 'numeric',
     month: 'short',
@@ -126,13 +148,15 @@ function formatTimeOnly(value: string | Date | null | undefined): string {
   const d = parseSafeDate(value)
   if (!d) return '—'
   return d.toLocaleTimeString('ar-IQ', {
+    timeZone: IRAQ_TIME_ZONE,
     hour: '2-digit',
     minute: '2-digit',
   })
 }
 
 function getPaymentInstallmentId(pay: ReceivedPaymentItem): string | undefined {
-  return pay.installment?.id ?? pay.installmentId
+  const raw = pay.installment?.id ?? pay.installmentId
+  return raw ? String(raw).trim() : undefined
 }
 
 function getInstallmentStartDayKey(
@@ -141,12 +165,7 @@ function getInstallmentStartDayKey(
 ): string {
   const parsed = parseSafeDate(createdAt)
   if (!parsed) return todayKey
-  const startDay = new Date(
-    parsed.getFullYear(),
-    parsed.getMonth(),
-    parsed.getDate()
-  )
-  const key = toDayKey(startDay)
+  const key = toDayKey(parsed)
   if (!key) return todayKey
   return key > todayKey ? todayKey : key
 }
@@ -164,6 +183,7 @@ function extractPaymentsFromClients(
           installment: {
             id: inst.id,
             stufName: inst.stufName,
+            dailyAmount: inst.dailyAmount,
             remainingAmount: inst.remainingAmount,
             client: {
               id: client.id,
@@ -176,6 +196,29 @@ function extractPaymentsFromClients(
     }
   }
   return list
+}
+
+function getVarianceBadge(
+  amountPaid: number,
+  expectedDaily: number
+): { kind: 'OVER' | 'UNDER' | 'EXACT' | 'NO_RATE'; label: string } {
+  if (expectedDaily <= 0) {
+    return { kind: 'NO_RATE', label: 'بدون قسط يومي محدد' }
+  }
+  const diff = amountPaid - expectedDaily
+  if (diff > 0) {
+    return {
+      kind: 'OVER',
+      label: `أكثر من المقرر (+${diff.toLocaleString('en-US')})`,
+    }
+  }
+  if (diff < 0) {
+    return {
+      kind: 'UNDER',
+      label: `أقل من المقرر (-${Math.abs(diff).toLocaleString('en-US')})`,
+    }
+  }
+  return { kind: 'EXACT', label: 'مطابق للمقرر' }
 }
 
 export default function DailyReceivedBoard({
@@ -205,13 +248,11 @@ export default function DailyReceivedBoard({
 
   const currentMonthDaysKeys = useMemo(() => {
     const keys: string[] = []
-    const now = new Date()
-    const year = now.getFullYear()
-    const month = now.getMonth()
-    const todayDay = now.getDate()
+    const { year, monthIndex, day: todayDay } = getIraqParts(new Date())
+    const m = String(monthIndex + 1).padStart(2, '0')
 
     for (let day = todayDay; day >= 1; day--) {
-      keys.push(toDayKey(new Date(year, month, day)))
+      keys.push(`${year}-${m}-${String(day).padStart(2, '0')}`)
     }
     return keys
   }, [])
@@ -230,13 +271,13 @@ export default function DailyReceivedBoard({
     const found = seededClients.find((c) => c.id === initialClientId)
     return found?.clientName || ''
   })
+  const [onlyUnderpaid, setOnlyUnderpaid] = useState<boolean>(false)
 
   const [editingPayId, setEditingPayId] = useState<string | null>(null)
   const [confirmingDeletePayId, setConfirmingDeletePayId] = useState<string | null>(null)
   const [editAmountInput, setEditAmountInput] = useState<string>('')
   const [busyPayId, setBusyPayId] = useState<string | null>(null)
 
-  // Backfill / mark unpaid day as paid state
   const [backfillRowKey, setBackfillRowKey] = useState<string | null>(null)
   const [backfillAmountInput, setBackfillAmountInput] = useState<string>('')
 
@@ -281,30 +322,53 @@ export default function DailyReceivedBoard({
     void loadOverview()
   }, [seededPayments, seededClients, loadOverview])
 
-  const installmentStartMap = useMemo(() => {
-    const map = new Map<string, string>()
+  const installmentMetaMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        startKey: string
+        dailyAmount: number
+        remainingAmount: number
+        clientName: string
+        phone?: string | null
+        stufName: string
+        isCompleted: boolean
+      }
+    >()
     for (const client of clients) {
       for (const inst of client.installments ?? []) {
-        map.set(
-          inst.id,
-          getInstallmentStartDayKey(
+        const instId = String(inst.id).trim()
+        const totalContract =
+          Number(inst.principalAmount || 0) + Number(inst.profitAmount || 0)
+        const rem =
+          inst.remainingAmount !== undefined && inst.remainingAmount !== null
+            ? Number(inst.remainingAmount)
+            : Math.max(0, totalContract - Number(inst.currentAmount || 0))
+        map.set(instId, {
+          startKey: getInstallmentStartDayKey(
             inst.createdAt ?? client.createdAt,
             todayKey
-          )
-        )
+          ),
+          dailyAmount: Number(inst.dailyAmount || 0),
+          remainingAmount: rem,
+          clientName: client.clientName,
+          phone: client.phone,
+          stufName: inst.stufName,
+          isCompleted: rem <= 0 || inst.status === 'COMPLETED',
+        })
       }
     }
     return map
   }, [clients, todayKey])
 
   const activeMonthDaysKeys = useMemo(() => {
-    const startKeys = Array.from(installmentStartMap.values()).filter(
-      (k) => k <= todayKey
-    )
+    const startKeys = Array.from(installmentMetaMap.values())
+      .map((m) => m.startKey)
+      .filter((k) => k <= todayKey)
     if (startKeys.length === 0) return []
     const earliestKey = startKeys.reduce((min, k) => (k < min ? k : min))
     return currentMonthDaysKeys.filter((k) => k >= earliestKey)
-  }, [currentMonthDaysKeys, installmentStartMap, todayKey])
+  }, [currentMonthDaysKeys, installmentMetaMap, todayKey])
 
   const currentMonthSet = useMemo(
     () => new Set(currentMonthDaysKeys),
@@ -361,9 +425,18 @@ export default function DailyReceivedBoard({
 
   const selectedDayPayments = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-    if (!q) return rawSelectedDayPayments
-
     return rawSelectedDayPayments.filter((p) => {
+      const instId = getPaymentInstallmentId(p)
+      const expectedDaily =
+        (instId ? installmentMetaMap.get(instId)?.dailyAmount : undefined) ??
+        Number(p.installment?.dailyAmount || 0)
+      const variance = getVarianceBadge(Number(p.amountPaid || 0), expectedDaily)
+
+      if (onlyUnderpaid && variance.kind !== 'UNDER') {
+        return false
+      }
+
+      if (!q) return true
       const clientName = p.installment?.client?.clientName?.toLowerCase() || ''
       const phone = p.installment?.client?.phone?.toLowerCase() || ''
       const item = p.installment?.stufName?.toLowerCase() || ''
@@ -375,7 +448,17 @@ export default function DailyReceivedBoard({
         collector.includes(q)
       )
     })
-  }, [rawSelectedDayPayments, searchQuery])
+  }, [rawSelectedDayPayments, searchQuery, installmentMetaMap, onlyUnderpaid])
+
+  const underpaidCountOnSelectedDate = useMemo(() => {
+    return rawSelectedDayPayments.filter((p) => {
+      const instId = getPaymentInstallmentId(p)
+      const expectedDaily =
+        (instId ? installmentMetaMap.get(instId)?.dailyAmount : undefined) ??
+        Number(p.installment?.dailyAmount || 0)
+      return getVarianceBadge(Number(p.amountPaid || 0), expectedDaily).kind === 'UNDER'
+    }).length
+  }, [rawSelectedDayPayments, installmentMetaMap])
 
   const unpaidClientsOnSelectedDate = useMemo(() => {
     const paidInstallmentIds = new Set<string>()
@@ -399,8 +482,9 @@ export default function DailyReceivedBoard({
 
     for (const client of clients) {
       const activeInstallments = (client.installments ?? []).filter((inst) => {
+        const instId = String(inst.id).trim()
         const startKey =
-          installmentStartMap.get(inst.id) ??
+          installmentMetaMap.get(instId)?.startKey ??
           getInstallmentStartDayKey(inst.createdAt ?? client.createdAt, todayKey)
         if (selectedDate < startKey) return false
 
@@ -414,7 +498,8 @@ export default function DailyReceivedBoard({
       })
 
       for (const inst of activeInstallments) {
-        if (paidInstallmentIds.has(inst.id)) continue
+        const instId = String(inst.id).trim()
+        if (paidInstallmentIds.has(instId)) continue
 
         if (q) {
           const nameMatch = (client.clientName || '').toLowerCase().includes(q)
@@ -448,7 +533,7 @@ export default function DailyReceivedBoard({
     clients,
     rawSelectedDayPayments,
     searchQuery,
-    installmentStartMap,
+    installmentMetaMap,
     selectedDate,
     todayKey,
   ])
@@ -459,6 +544,84 @@ export default function DailyReceivedBoard({
       0
     )
   }, [selectedDayPayments])
+
+  const todayExpectedAmount = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    let sum = 0
+
+    for (const client of clients) {
+      for (const inst of client.installments ?? []) {
+        const instId = String(inst.id).trim()
+        const meta = installmentMetaMap.get(instId)
+        const startKey =
+          meta?.startKey ??
+          getInstallmentStartDayKey(inst.createdAt ?? client.createdAt, todayKey)
+        if (selectedDate < startKey) continue
+
+        const rem = meta?.remainingAmount ?? Number(inst.remainingAmount || 0)
+        if (rem <= 0 || inst.status === 'COMPLETED') continue
+
+        if (q) {
+          const nameMatch = (client.clientName || '').toLowerCase().includes(q)
+          const phoneMatch = (client.phone || '').toLowerCase().includes(q)
+          const itemMatch = (inst.stufName || '').toLowerCase().includes(q)
+          if (!nameMatch && !phoneMatch && !itemMatch) continue
+        }
+
+        sum += Number(inst.dailyAmount || 0)
+      }
+    }
+    return sum
+  }, [clients, installmentMetaMap, selectedDate, todayKey, searchQuery])
+
+  const todayPaidAmount = selectedDayTotal
+
+  // Sum of unpaid daily amounts (non-payers + underpaid shortfall), never netted against overpayments
+  const todayUnpaidOnlyAmount = useMemo(() => {
+    const unpaidFromNonPayers = unpaidClientsOnSelectedDate.reduce(
+      (sum, row) => sum + (Number(row.dailyAmount) || 0),
+      0
+    )
+
+    const paidByInst = new Map<string, number>()
+    for (const p of selectedDayPayments) {
+      const instId = getPaymentInstallmentId(p)
+      if (!instId) continue
+      paidByInst.set(instId, (paidByInst.get(instId) ?? 0) + (Number(p.amountPaid) || 0))
+    }
+
+    let underpaidShortfall = 0
+    for (const [instId, paidAmt] of paidByInst.entries()) {
+      const expected = Number(installmentMetaMap.get(instId)?.dailyAmount || 0)
+      if (expected > 0 && paidAmt < expected) {
+        underpaidShortfall += expected - paidAmt
+      }
+    }
+
+    return unpaidFromNonPayers + underpaidShortfall
+  }, [unpaidClientsOnSelectedDate, selectedDayPayments, installmentMetaMap])
+
+  const monthlyExpectedAmount = useMemo(() => {
+    const daysCount = currentMonthDaysKeys.length
+    let dailySum = 0
+    for (const meta of installmentMetaMap.values()) {
+      if (meta.remainingAmount > 0) {
+        dailySum += meta.dailyAmount
+      }
+    }
+    return dailySum * daysCount
+  }, [installmentMetaMap, currentMonthDaysKeys.length])
+
+  const monthlyPaidAmount = useMemo(() => {
+    return paymentsInCurrentMonth.reduce(
+      (sum, p) => sum + (Number(p.amountPaid) || 0),
+      0
+    )
+  }, [paymentsInCurrentMonth])
+
+  const monthlyUnpaidAmount = useMemo(() => {
+    return Math.max(0, monthlyExpectedAmount - monthlyPaidAmount)
+  }, [monthlyExpectedAmount, monthlyPaidAmount])
 
   const handleDateChange = (val: string) => {
     if (!val) return
@@ -520,7 +683,7 @@ export default function DailyReceivedBoard({
         prev.map((c) => ({
           ...c,
           installments: (c.installments ?? []).map((inst) => {
-            if (inst.id !== targetInstId) return inst
+            if (String(inst.id).trim() !== targetInstId) return inst
             return {
               ...inst,
               currentAmount: Math.max(0, Number(inst.currentAmount || 0) + diff),
@@ -586,7 +749,7 @@ export default function DailyReceivedBoard({
         prev.map((c) => ({
           ...c,
           installments: (c.installments ?? []).map((inst) => {
-            if (inst.id !== targetInstId) return inst
+            if (String(inst.id).trim() !== targetInstId) return inst
             return {
               ...inst,
               currentAmount: Math.max(
@@ -645,15 +808,7 @@ export default function DailyReceivedBoard({
       return
     }
 
-    const [y, m, d] = selectedDate.split('-').map(Number)
-    const targetDateIso = new Date(
-      y || new Date().getFullYear(),
-      (m || 1) - 1,
-      d || 1,
-      12,
-      0,
-      0
-    ).toISOString()
+    const targetDateIso = `${selectedDate}T09:00:00.000+03:00`
 
     const tempId = `backfill_${row.installmentId}_${selectedDate}_${Date.now()}`
     const optimisticPay: ReceivedPaymentItem = {
@@ -665,6 +820,7 @@ export default function DailyReceivedBoard({
       installment: {
         id: row.installmentId,
         stufName: row.stufName,
+        dailyAmount: row.dailyAmount,
         remainingAmount: Math.max(0, row.remainingAmount - amountPaid),
         client: {
           id: row.clientId,
@@ -723,7 +879,6 @@ export default function DailyReceivedBoard({
           )
         }
       } else {
-        // Uses /api/payments/update with dayKey & createdAt so your update endpoint can handle backfill
         const res = await fetch('/api/payments/update', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -770,10 +925,10 @@ export default function DailyReceivedBoard({
       <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-5 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-900">
-            الدفعات المستلمة اليومية (الشهر الحالي فقط)
+            الدفعات المستلمة اليومية (الشهر الحالي — توقيت العراق)
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            يعرض من دفع ومن لم يدفع في اليوم المحدد (من تاريخ بدء القسط) مع تعديل أو حذف أو تسوية فورية.
+            يعرض من دفع ومن لم يدفع في اليوم المحدد مع بيان الزيادة أو النقص مقارنة بالقسط اليومي.
           </p>
         </div>
 
@@ -831,7 +986,7 @@ export default function DailyReceivedBoard({
       </div>
 
       {/* Selected Day Summary */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
           <p className="text-xs text-slate-500 border-b border-slate-200 pb-2">التاريخ المحدد</p>
           <p className="text-sm font-bold text-slate-900 mt-1">
@@ -848,36 +1003,91 @@ export default function DailyReceivedBoard({
           </p>
         </div>
 
-        <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
-          <p className="text-xs text-slate-500 border-b border-slate-200 pb-2">إجمالي المقبوض في هذا اليوم</p>
-          <p className="text-lg font-bold text-emerald-700 mt-1">
-            {selectedDayTotal.toLocaleString('en-US')}
+        <div className="bg-blue-50/80 border rounded-2xl font-medium border-blue-200 shadow-sm p-3">
+          <p className="text-xs text-blue-950 border-b border-blue-200 pb-2">
+            المفروض دفعه اليوم
+          </p>
+          <p className="text-lg font-bold text-blue-900 mt-1">
+            {todayExpectedAmount.toLocaleString('en-US')}
           </p>
         </div>
 
-        <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3">
-          <p className="text-xs text-slate-500 border-b border-slate-200 pb-2">لم يدفعوا في هذا اليوم</p>
-          <p className="text-lg font-bold text-rose-700 mt-1">
-            {unpaidClientsOnSelectedDate.length.toLocaleString('en-US')}
+        <div className="bg-emerald-50/80 border rounded-2xl font-medium border-emerald-200 shadow-sm p-3">
+          <p className="text-xs text-emerald-950 border-b border-emerald-200 pb-2">
+            المدفوع اليوم
+          </p>
+          <p className="text-lg font-bold text-emerald-900 mt-1">
+            {todayPaidAmount.toLocaleString('en-US')}
+          </p>
+        </div>
+
+        <div className="bg-rose-50/80 border rounded-2xl font-medium border-rose-200 shadow-sm p-3">
+          <p className="text-xs text-rose-950 border-b border-rose-200 pb-2">
+            غير المدفوع اليوم
+          </p>
+          <p className="text-lg font-bold text-rose-900 mt-1">
+            {todayUnpaidOnlyAmount.toLocaleString('en-US')}
+          </p>
+        </div>
+      </div>
+
+      {/* Monthly Expected / Paid / Unpaid Summary Fields */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="bg-indigo-50/70 border rounded-2xl font-medium border-indigo-200 shadow-sm p-3">
+          <p className="text-xs text-indigo-950 border-b border-indigo-200 pb-2">
+            المفروض دفعه في الشهر
+          </p>
+          <p className="text-lg font-bold text-indigo-900 mt-1">
+            {monthlyExpectedAmount.toLocaleString('en-US')}
+          </p>
+        </div>
+
+        <div className="bg-emerald-50/70 border rounded-2xl font-medium border-emerald-200 shadow-sm p-3">
+          <p className="text-xs text-emerald-950 border-b border-emerald-200 pb-2">
+            المدفوع في الشهر
+          </p>
+          <p className="text-lg font-bold text-emerald-900 mt-1">
+            {monthlyPaidAmount.toLocaleString('en-US')}
+          </p>
+        </div>
+
+        <div className="bg-amber-50/70 border rounded-2xl font-medium border-amber-200 shadow-sm p-3">
+          <p className="text-xs text-amber-950 border-b border-amber-200 pb-2">
+            غير المدفوع في الشهر
+          </p>
+          <p className="text-lg font-bold text-amber-900 mt-1">
+            {monthlyUnpaidAmount.toLocaleString('en-US')}
           </p>
         </div>
       </div>
 
       {/* Clients Who PAID on Selected Date */}
       <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3 space-y-3">
-        <div className="flex items-center justify-between border-b pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
           <h2 className="text-base font-bold text-emerald-900">
             العملاء الذين دفعوا في {formatDayLabel(selectedDate)} ({selectedDayPayments.length.toLocaleString('en-US')})
           </h2>
-          {selectedDate !== todayKey && (
+          <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => setSelectedDate(todayKey)}
-              className="text-xs font-bold text-blue-600 hover:underline cursor-pointer"
+              onClick={() => setOnlyUnderpaid((prev) => !prev)}
+              className={`text-xs font-bold px-2.5 py-1 rounded-lg border cursor-pointer transition ${onlyUnderpaid
+                ? 'bg-amber-600 text-white border-amber-700'
+                : 'bg-white text-amber-900 border-amber-300 hover:bg-amber-50'
+                }`}
             >
-              العودة إلى اليوم
+              أقل من المقرر ({underpaidCountOnSelectedDate})
             </button>
-          )}
+            {selectedDate !== todayKey && (
+              <button
+                type="button"
+                onClick={() => setSelectedDate(todayKey)}
+                className="text-xs font-bold text-blue-600 hover:underline cursor-pointer"
+              >
+                العودة إلى اليوم
+              </button>
+            )}
+          </div>
         </div>
 
         {loading && payments.length === 0 ? (
@@ -886,7 +1096,9 @@ export default function DailyReceivedBoard({
           </p>
         ) : selectedDayPayments.length === 0 ? (
           <div className="p-5 rounded-xl bg-slate-50 border text-center text-sm font-bold text-slate-600">
-            لا توجد دفعات مسجلة في هذا اليوم.
+            {onlyUnderpaid
+              ? 'لا توجد دفعات أقل من المقرر في هذا اليوم.'
+              : 'لا توجد دفعات مسجلة في هذا اليوم.'}
           </div>
         ) : (
           <div className="space-y-2.5 max-h-96 overflow-y-auto pr-0.5">
@@ -895,9 +1107,26 @@ export default function DailyReceivedBoard({
                 pay.installment?.client?.clientName || 'عميل غير معروف'
               const phone = pay.installment?.client?.phone || ''
               const stufName = pay.installment?.stufName || 'قسط'
+              const instId = getPaymentInstallmentId(pay)
+              const expectedDaily =
+                (instId ? installmentMetaMap.get(instId)?.dailyAmount : undefined) ??
+                Number(pay.installment?.dailyAmount || 0)
+              const variance = getVarianceBadge(
+                Number(pay.amountPaid || 0),
+                expectedDaily
+              )
               const isEditing = editingPayId === pay.id
               const isConfirmingDelete = confirmingDeletePayId === pay.id
               const isBusy = busyPayId === pay.id
+
+              const varianceStyle =
+                variance.kind === 'OVER'
+                  ? 'bg-sky-100 text-sky-950 border-sky-300'
+                  : variance.kind === 'UNDER'
+                    ? 'bg-amber-100 text-amber-950 border-amber-300'
+                    : variance.kind === 'EXACT'
+                      ? 'bg-emerald-100 text-emerald-950 border-emerald-300'
+                      : 'bg-slate-100 text-slate-700 border-slate-300'
 
               return (
                 <div
@@ -918,10 +1147,21 @@ export default function DailyReceivedBoard({
                         <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-slate-800">
                           {stufName}
                         </span>
+                        <span
+                          className={`text-[11px] font-bold px-2 py-0.5 rounded-full border ${varianceStyle}`}
+                        >
+                          {variance.label}
+                        </span>
                       </div>
 
                       <div className="text-xs text-slate-600 flex flex-wrap gap-3">
                         <span>الوقت: {formatTimeOnly(pay.createdAt)}</span>
+                        {expectedDaily > 0 && (
+                          <span>
+                            المقرر اليومي:{' '}
+                            <strong>{expectedDaily.toLocaleString('en-US')}</strong>
+                          </span>
+                        )}
                         <span>
                           المندوب: <strong>{pay.deliveryName || 'غير محدد'}</strong>
                         </span>
@@ -1149,7 +1389,7 @@ export default function DailyReceivedBoard({
         )}
       </div>
 
-      {/* Current Month Days Overview */}
+      {/* Current Month Days Overview (6-7 Columns Grid) */}
       <div className="bg-slate-50 border rounded-2xl font-medium border-blue-200 shadow-md p-3 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
           <div>
@@ -1167,7 +1407,7 @@ export default function DailyReceivedBoard({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2 max-h-80 overflow-y-auto pr-0.5">
+        <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7 gap-2 max-h-80 overflow-y-auto pr-0.5">
           {dayStatusList.map((d) => {
             const isSelected = d.dayKey === selectedDate
 
@@ -1180,7 +1420,7 @@ export default function DailyReceivedBoard({
                   setBackfillRowKey(null)
                   setBackfillAmountInput('')
                 }}
-                className={`p-2.5 rounded-xl border text-right transition cursor-pointer space-y-1 ${isSelected ? 'ring-2 ring-blue-600 border-blue-600 ' : ''
+                className={`p-2 rounded-xl border text-right transition cursor-pointer space-y-1 ${isSelected ? 'ring-2 ring-blue-600 border-blue-600 ' : ''
                   }${d.hasPayments
                     ? 'bg-emerald-50 border-emerald-200 hover:bg-emerald-100/80 text-emerald-950'
                     : 'bg-rose-50/70 border-rose-200 hover:bg-rose-100/70 text-rose-950'

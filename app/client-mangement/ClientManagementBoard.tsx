@@ -413,7 +413,6 @@ export default function ClientManagementBoard({
     const previousClients = clients
     setSavingEdit(true)
 
-    // Optimistic update
     setClients((prev) =>
       prev.map((c) =>
         c.id === editingClient.id
@@ -616,6 +615,7 @@ export default function ClientManagementBoard({
     installmentId: string
   ) => {
     const cleanInstId = String(installmentId || '').trim()
+    const cleanClientId = String(clientId || '').trim()
     if (!cleanInstId) {
       showAlert('معرف المادة غير متوفر في السجل', false)
       return
@@ -626,7 +626,7 @@ export default function ClientManagementBoard({
 
     setClients((prev) =>
       prev.map((c) =>
-        c.id === clientId
+        c.id === cleanClientId
           ? {
             ...c,
             installments: (c.installments ?? []).filter(
@@ -643,18 +643,18 @@ export default function ClientManagementBoard({
 
     try {
       if (onDeleteInstallment) {
-        const result = await onDeleteInstallment(clientId, cleanInstId)
+        const result = await onDeleteInstallment(cleanClientId, cleanInstId)
         if (!result.ok) {
           setClients(previousClients)
           showAlert(result.error || 'فشل حذف المادة', false)
           return
         }
       } else {
-        const res = await fetch('/api/installments/delete', {
-          method: 'POST',
+        const res = await fetch('/api/clients/installment', {
+          method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            clientId,
+            clientId: cleanClientId,
             installmentId: cleanInstId,
             id: cleanInstId,
           }),
@@ -877,10 +877,12 @@ export default function ClientManagementBoard({
       {/* Edit Client Modal */}
       {editingClient && (
         <div
+          dir="rtl"
           className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
           onClick={closeEditModal}
         >
           <form
+            dir="rtl"
             onSubmit={(e) => void handleSaveClientEdit(e)}
             onClick={(e) => e.stopPropagation()}
             className="bg-white rounded-2xl shadow-2xl w-full max-w-xl max-h-[90vh] overflow-y-auto p-6 space-y-4 text-right"
@@ -1015,8 +1017,12 @@ export default function ClientManagementBoard({
                     onChange={async (e) => {
                       const file = e.target.files?.[0]
                       if (!file) return
-                      const dataUrl = await readImageFileAsDataUrl(file)
-                      slot.setValue(dataUrl)
+                      try {
+                        const dataUrl = await readImageFileAsDataUrl(file)
+                        slot.setValue(dataUrl)
+                      } catch {
+                        showAlert('تعذر قراءة الصورة', false)
+                      }
                     }}
                     className="block w-full text-[11px] text-slate-600 file:mr-0 file:py-1 file:px-2 file:rounded-lg file:border-0 file:text-[11px] file:font-bold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer"
                   />
@@ -1058,6 +1064,7 @@ export default function ClientManagementBoard({
       {/* Client Stuff / Installments Manager Modal (Edit Creator User & Delete Individual Stuff) */}
       {managingClient && (
         <div
+          dir="rtl"
           className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
           onClick={() => {
             setManagingClientId(null)
@@ -1066,6 +1073,7 @@ export default function ClientManagementBoard({
           }}
         >
           <div
+            dir="rtl"
             onClick={(e) => e.stopPropagation()}
             className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[88vh] overflow-y-auto p-6 space-y-4 text-right"
           >
@@ -1116,7 +1124,7 @@ export default function ClientManagementBoard({
                           <p className="text-sm font-bold text-slate-900">
                             {inst.stufName || 'مادة غير مسماة'}
                           </p>
-                          <p className="text-xs text-slate-600 mt-0.5">
+                          <p className="text-sm font-bold text-slate-600 mt-2">
                             الكلي: <strong>{formatMoney(contract)}</strong> · المدفوع:{' '}
                             <strong className="text-emerald-700">{formatMoney(paid)}</strong> · المتبقي:{' '}
                             <strong className="text-rose-700">{formatMoney(rem)}</strong> · الربح:{' '}
@@ -1124,7 +1132,7 @@ export default function ClientManagementBoard({
                               {formatMoney(inst.profitAmount)}
                             </strong>
                           </p>
-                          <p className="text-xs text-slate-500 mt-0.5">
+                          <p className="text-sm font-bold text-slate-500 mt-2">
                             المالك: <strong className="text-slate-700">{creatorName}</strong>
                           </p>
                         </div>

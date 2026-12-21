@@ -105,6 +105,27 @@ function normalizeText(value: string | null | undefined): string {
   return (value ?? '').trim().toLowerCase()
 }
 
+function getPaymentVarianceNotice(
+  paidToday: number,
+  dailyAmount: number
+): { label: string; className: string } | null {
+  if (paidToday <= 0 || dailyAmount <= 0) return null
+  const diff = paidToday - dailyAmount
+  if (diff > 0) {
+    return {
+      label: `دفع أكثر من المقرر (+${diff.toLocaleString('en-US')})`,
+      className: 'bg-sky-100 text-sky-900 border border-sky-200',
+    }
+  }
+  if (diff < 0) {
+    return {
+      label: `دفع أقل من المقرر (${diff.toLocaleString('en-US')})`,
+      className: 'bg-orange-100 text-orange-900 border border-orange-200',
+    }
+  }
+  return null
+}
+
 export default function DailyPaysHistory({
   clients = [],
   initialPayments = [],
@@ -127,8 +148,8 @@ export default function DailyPaysHistory({
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'RECEIVED' | 'PENDING'>(
     initialStatusFilter
   )
-  const [sortBy, setSortBy] = useState<'PRIORITY' | 'NAME'>('PRIORITY')
-  const [compactView, setCompactView] = useState<boolean>(false)
+  const [sortBy] = useState<'PRIORITY' | 'NAME'>('PRIORITY')
+  const [compactView] = useState<boolean>(false)
 
   const todayKey = useMemo(() => toDateKey(new Date()), [])
 
@@ -402,12 +423,9 @@ export default function DailyPaysHistory({
     [filteredTasks]
   )
 
+  // Count every task's dailyAmount so advance-covered tasks aren't zeroed out in the total
   const totalExpectedToday = useMemo(
-    () =>
-      filteredTasks.reduce(
-        (sum, item) => sum + (item.isAdvanceCovered ? 0 : item.dailyAmount),
-        0
-      ),
+    () => filteredTasks.reduce((sum, item) => sum + item.dailyAmount, 0),
     [filteredTasks]
   )
 
@@ -457,8 +475,6 @@ export default function DailyPaysHistory({
         </div>
 
         <div className="flex items-center gap-1.5 flex-wrap">
-
-
           {hasActiveFilters && (
             <Button
               type="button"
@@ -627,6 +643,11 @@ export default function DailyPaysHistory({
             const canQuickPay =
               !task.isReceived && !task.isAdvanceCovered && Boolean(onSelectClientForCut)
 
+            const varianceNotice = getPaymentVarianceNotice(
+              task.paidToday,
+              task.dailyAmount
+            )
+
             return (
               <div
                 key={task.taskKey}
@@ -659,6 +680,16 @@ export default function DailyPaysHistory({
                     )}
                   </div>
                 </div>
+
+                {varianceNotice && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded-lg text-[11px] font-bold ${varianceNotice.className}`}
+                    >
+                      {varianceNotice.label}
+                    </span>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                   <span>
